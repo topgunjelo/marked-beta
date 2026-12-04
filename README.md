@@ -2,7 +2,7 @@
 
 **Left your laptop alone? See what Windows recorded while you were away.**
 
-Say you locked your laptop before class. When you get back, open Marked and review just that stretch of time. You might see failed sign-ins, a restart, a USB device Windows noticed, or a program start if Windows recorded it.
+Say you locked your laptop and stepped away. When you get back, open Marked and review just that stretch of time. You might see failed sign-ins, a restart, a USB device Windows noticed, or a program start if Windows recorded it.
 
 Marked turns those records into a short explanation you can check. **“Six failed sign-ins”** takes you straight to the six records behind it. If Marked couldn’t read sign-in history for that period, it shows the gap. That helps you tell the difference between an empty timeline and a missing source.
 
