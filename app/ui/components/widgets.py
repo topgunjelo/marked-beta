@@ -1,0 +1,508 @@
+"""Small reusable building blocks. Styling comes from properties resolved in theme.stylesheet()."""
+
+from __future__ import annotations
+
+from html import escape
+
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QGuiApplication, QIcon, QKeySequence, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QComboBox,
+    QDateTimeEdit,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLayout,
+    QMenu,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.ui.components.brand import paint_icon_monogram
+from app.ui.theme import Tokens
+
+ZWSP = "​"
+
+
+def breakable(text: str, every: int = 32, longer_than: int = 44) -> str:
+    """Insert display-only wrap opportunities into long tokens."""
+    out = []
+    for token in str(text).split(" "):
+        if len(token) > longer_than and ZWSP not in token:
+            token = ZWSP.join(token[i:i + every] for i in range(0, len(token), every))
+        out.append(token)
+    return " ".join(out)
+
+
+class WrapLabel(QLabel):
+    def __init__(self, text: str = "", parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setWordWrap(True)
+        self.setText(text)
+
+    def setText(self, text: str) -> None:  # noqa: N802 - Qt override
+        self._original = text
+        super().setText(text if ZWSP in text else breakable(text, every=16, longer_than=32))
+
+    def text(self) -> str:
+        return self._original
+
+    def clear(self) -> None:
+        self.setText("")
+
+    def _copy(self) -> None:
+        if self.hasSelectedText():
+            start = self.selectionStart() * 2  # Qt selection positions count UTF-16 code units.
+            size = len(self.selectedText().encode("utf-16-le"))
+            selected = super().text().encode("utf-16-le")[start:start + size].decode("utf-16-le")
+            QGuiApplication.clipboard().setText(selected if ZWSP in self._original else selected.replace(ZWSP, ""))
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.matches(QKeySequence.StandardKey.Copy) and self.hasSelectedText():
+            self._copy()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        if not self.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByMouse:
+            return super().contextMenuEvent(event)
+        menu = QMenu(self)
+        copy = menu.addAction("Copy", self._copy)
+        copy.setEnabled(self.hasSelectedText())
+        length = len(super().text().encode("utf-16-le")) // 2
+        menu.addAction("Select all", lambda: self.setSelection(0, length))
+        menu.exec(event.globalPos())
+        menu.deleteLater()
+
+
+def label(text: str = "", role: str | None = None, wrap: bool = False, selectable: bool = False) -> QLabel:
+    lbl = WrapLabel() if wrap else QLabel()
+    lbl.setTextFormat(Qt.TextFormat.PlainText)
+    lbl.setText(text)
+    if role:
+        lbl.setProperty("role", role)
+    lbl.setWordWrap(wrap)
+    if selectable:
+        lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.TextSelectableByKeyboard)
+        lbl.setCursor(Qt.CursorShape.IBeamCursor)
+    return lbl
+
+
+def literal_auto_text(text: str) -> str:
+    """Keep literal evidence readable in Qt tooltips and prompts that auto-detect rich text."""
+    if "<" not in text:
+        return text
+    return "<p>" + escape(text).replace("\n", "<br/>") + "</p>"
+
+
+def button(text: str, primary: bool = False, danger: bool = False, compact: bool = False, shortcut_hint: str = "") -> QPushButton:
+    """A push button in one of the two styles from theme.py: primary (filled) or outlined secondary (default).
+
+    There is deliberately no borderless variant: every clickable control shows its edge at rest.
+    `compact` only tightens the padding for dense rows.
+    """
+    b = QPushButton(text)
+    if primary:
+        b.setProperty("primary", True)
+    if danger:
+        b.setProperty("danger", True)
+    if compact:
+        b.setProperty("compact", True)
+    b.setCursor(Qt.CursorShape.PointingHandCursor)
+    b.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+    if shortcut_hint:
+        b.setToolTip(shortcut_hint)
+    return b
+
+
+TEXT_MARGIN = 8  # inner left/right space of number and date fields (QSS padding does not reach their edit field)
+
+
+class NumberBox(QSpinBox):
+    """A whole-number field that always fits its widest value. Units go in a separate label after it."""
+
+    def __init__(self, minimum: int, maximum: int, value: int | None = None, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setRange(minimum, maximum)
+        if value is not None:
+            self.setValue(value)
+        self.lineEdit().setTextMargins(TEXT_MARGIN, 0, TEXT_MARGIN, 0)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt override
+        base = super().sizeHint()
+        fm = self.fontMetrics()
+        widest = max(fm.horizontalAdvance(self.prefix() + self.textFromValue(v) + self.suffix())
+                     for v in (self.minimum(), self.maximum()))
+        # widest value + inner margins + borders, the line edit's own 2 px padding and one spare digit for the
+        # caret, all measured from the font in use, so the field grows with Windows scaling and font size
+        return QSize(widest + 2 * TEXT_MARGIN + 2 + 4 + fm.horizontalAdvance("0"), base.height())
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt override
+        return self.sizeHint()
+
+
+class FilterCombo(QComboBox):
+    """A filter drop-down that shows its longest option when there is room and shrinks, eliding, when there isn't.
+
+    Its preferred width fits every option; its minimum width fits a few characters, so a narrow window
+    squeezes it instead of pushing other controls out of view. Each option has a tooltip with its full text.
+    """
+
+    def __init__(self, min_chars: int = 7, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(min_chars)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt override
+        base = super().sizeHint()
+        fm = self.fontMetrics()
+        widest = max((fm.horizontalAdvance(self.itemText(i)) for i in range(self.count())), default=0)
+        room = self.minimumContentsLength() * fm.horizontalAdvance("x")
+        return QSize(base.width() + max(0, widest - room) + 4, base.height())
+
+
+class DateTimeBox(QDateTimeEdit):
+    """A date-and-time field with the same inner margins as NumberBox, sized from its own text."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.lineEdit().setTextMargins(TEXT_MARGIN, 0, TEXT_MARGIN, 0)
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt override
+        base = super().sizeHint()
+        return QSize(base.width() + 2 * TEXT_MARGIN, base.height())
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt override
+        return self.sizeHint()
+
+
+class FlowLayout(QLayout):
+    """Lays widgets out left to right and wraps to a new line when the row is full (height-for-width)."""
+
+    def __init__(self, parent: QWidget | None = None, h_spacing: int = 6, v_spacing: int = 6):
+        super().__init__(parent)
+        self._items = []
+        self._h, self._v = h_spacing, v_spacing
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item) -> None:  # noqa: N802 - Qt override
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, i):  # noqa: N802 - Qt override
+        return self._items[i] if 0 <= i < len(self._items) else None
+
+    def takeAt(self, i):  # noqa: N802 - Qt override
+        return self._items.pop(i) if 0 <= i < len(self._items) else None
+
+    def expandingDirections(self):  # noqa: N802 - Qt override
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802 - Qt override
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802 - Qt override
+        return self._do_layout(QRect(0, 0, width, 0), apply=False)
+
+    def setGeometry(self, rect) -> None:  # noqa: N802 - Qt override
+        super().setGeometry(rect)
+        self._do_layout(rect, apply=True)
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt override
+        width = sum(i.sizeHint().width() for i in self._items) + self._h * max(0, len(self._items) - 1)
+        height = max((i.sizeHint().height() for i in self._items), default=0)
+        m = self.contentsMargins()
+        return QSize(width + m.left() + m.right(), height + m.top() + m.bottom())
+
+    def minimumSize(self) -> QSize:  # noqa: N802 - Qt override
+        size = QSize()
+        for i in self._items:
+            size = size.expandedTo(i.minimumSize())
+        m = self.contentsMargins()
+        return size + QSize(m.left() + m.right(), m.top() + m.bottom())
+
+    def _do_layout(self, rect, apply: bool) -> int:
+        m = self.contentsMargins()
+        area = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x, y, line_h = area.x(), area.y(), 0
+        rows: list[list] = [[]]
+        for item in self._items:
+            if item.widget() is not None and item.widget().isHidden():
+                continue
+            hint = item.sizeHint()
+            if x > area.x() and x + hint.width() > area.right() + 1:
+                x, y = area.x(), y + line_h + self._v
+                line_h = 0
+                rows.append([])
+            rows[-1].append((item, QPoint(x, y), hint))
+            x += hint.width() + self._h
+            line_h = max(line_h, hint.height())
+        if apply:
+            for row in rows:  # centre every item vertically on its line
+                h = max((hint.height() for _, _, hint in row), default=0)
+                for item, pos, hint in row:
+                    item.setGeometry(QRect(pos + QPoint(0, (h - hint.height()) // 2), hint))
+        return y + line_h - rect.y() + m.bottom()
+
+
+def panel(layout_cls=QVBoxLayout, margins=(16, 14, 16, 14), spacing: int = 8) -> tuple[QFrame, QVBoxLayout]:
+    frame = QFrame()
+    frame.setProperty("panel", True)
+    lay = layout_cls(frame)
+    lay.setContentsMargins(*margins)
+    lay.setSpacing(spacing)
+    return frame, lay
+
+
+def clear_layout(layout) -> None:
+    """Remove and delete everything in a layout, including nested layouts and their widgets."""
+    while layout.count():
+        item = layout.takeAt(0)
+        if item.widget():
+            item.widget().hide()  # gone from view now, even before the deferred delete runs
+            item.widget().deleteLater()
+        elif item.layout():
+            clear_layout(item.layout())
+            item.layout().deleteLater()
+
+
+def divider(vertical: bool = False) -> QFrame:
+    f = QFrame()
+    f.setProperty("vdivider" if vertical else "divider", True)
+    return f
+
+
+class ScrollPage(QScrollArea):
+    """Vertical scroll container that sizes its content with height-for-width.
+
+    QScrollArea's resizable mode can squeeze word-wrapped labels that were added after the first
+    layout pass, so the content height is computed from the layout's totalHeightForWidth instead.
+    """
+
+    def __init__(self, inner: QWidget):
+        super().__init__()
+        self.setObjectName("Page")
+        self.setWidgetResizable(False)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        inner.setObjectName("PageBody")
+        self.setWidget(inner)
+        self._timer = QTimer(self, singleShot=True, interval=0)  # owned: never fires after deletion
+        self._timer.timeout.connect(self.sync)
+        inner.installEventFilter(self)
+
+    def eventFilter(self, obj, event):  # noqa: N802 - Qt override
+        if event.type() == QEvent.Type.LayoutRequest and obj is self.widget():
+            self._timer.start()
+        return super().eventFilter(obj, event)
+
+    def resizeEvent(self, e) -> None:  # noqa: N802 - Qt override
+        super().resizeEvent(e)
+        self.sync()
+
+    def sync(self) -> None:
+        inner = self.widget()
+        lay = inner.layout() if inner else None
+        if lay is None:
+            return
+        width = self.viewport().width()
+        lay.activate()
+        height = lay.totalHeightForWidth(width) if lay.hasHeightForWidth() else lay.totalSizeHint().height()
+        height = max(height, lay.totalMinimumSize().height(), self.viewport().height())
+        if inner.size() != QSize(width, height):
+            inner.resize(width, height)
+
+
+def scroll_page(inner: QWidget) -> QScrollArea:
+    return ScrollPage(inner)
+
+
+def column_page(max_width: int, margins=(28, 24, 28, 28), spacing: int = 16) -> tuple[QScrollArea, QVBoxLayout]:
+    """A scrolling page whose content column stops growing at max_width (left aligned).
+
+    The cap is applied through a horizontal layout so height-for-width is computed at the real width.
+    """
+    body = QWidget()
+    row = QHBoxLayout(body)
+    row.setContentsMargins(*margins)
+    row.setSpacing(0)
+    column = QWidget()
+    column.setMaximumWidth(max_width)
+    lay = QVBoxLayout(column)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(spacing)
+    row.addWidget(column, 1)
+    row.addStretch(0)
+    return ScrollPage(body), lay
+
+
+class StatusDot(QWidget):
+    """A 7 px state mark: filled = active, ring = inactive, muted colour only for warnings/errors."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setFixedSize(10, 10)
+        self._state = "off"
+        self._tokens: Tokens | None = None
+
+    def set_state(self, state: str, tokens: Tokens) -> None:
+        self._state, self._tokens = state, tokens
+        self.update()
+
+    def paintEvent(self, _):
+        if not self._tokens:
+            return
+        t = self._tokens
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(1.5, 1.5, 7, 7)
+        color = {"running": t.text, "collecting": t.text, "paused": t.text2, "error": t.error, "warning": t.warning}.get(self._state, t.text3)
+        if self._state in ("running", "collecting", "error", "warning"):
+            p.setBrush(QColor(color))
+            p.setPen(Qt.PenStyle.NoPen)
+        else:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(color), 1.4))
+        p.drawEllipse(r)
+
+
+class Segmented(QWidget):
+    """Mutually exclusive choice rendered as joined buttons (e.g. System / Light / Dark)."""
+
+    changed = Signal(str)
+
+    def __init__(self, options: list[tuple[str, str]], parent: QWidget | None = None):
+        super().__init__(parent)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        self.group = QButtonGroup(self)
+        self.buttons: dict[str, QPushButton] = {}
+        for i, (key, text) in enumerate(options):
+            b = QPushButton(text)
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setProperty("segment", "first" if i == 0 else "last" if i == len(options) - 1 else "true")
+            self.group.addButton(b)
+            self.buttons[key] = b
+            lay.addWidget(b)
+            b.clicked.connect(lambda _=False, k=key: self.changed.emit(k))
+        lay.addStretch(1)
+
+    def set_value(self, key: str) -> None:
+        if key in self.buttons:
+            self.buttons[key].setChecked(True)
+
+
+class EmptyState(QWidget):
+    def __init__(self, title: str, body: str, actions: list[QPushButton] | None = None, parent: QWidget | None = None):
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 48, 0, 48)
+        lay.setSpacing(8)
+        lay.addStretch(1)
+        t = self.title = label(title, "section")
+        t.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.body = label(body, "secondary", wrap=True)
+        self.body.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        lay.addWidget(t, 0, Qt.AlignmentFlag.AlignHCenter)
+        # Centre a width-capped column through a row, not an alignment flag: an aligned word-wrapped label
+        # gets its preferred width and loses its last line in narrow panes.
+        body_row = QHBoxLayout()
+        body_row.addStretch(1)
+        self.body.setMaximumWidth(460)
+        body_row.addWidget(self.body, 100)
+        body_row.addStretch(1)
+        lay.addLayout(body_row)
+        if actions:
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            row.addStretch(1)
+            for a in actions:
+                row.addWidget(a)
+            row.addStretch(1)
+            lay.addSpacing(10)
+            lay.addLayout(row)
+        lay.addStretch(2)
+
+
+class PageHeader(QWidget):
+    def __init__(self, title: str, subtitle: str = "", parent: QWidget | None = None):
+        super().__init__(parent)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        text = QVBoxLayout()
+        text.setSpacing(2)
+        self.title = label(title, "title")
+        text.addWidget(self.title)
+        self.subtitle = label(subtitle, "secondary", wrap=True)
+        self.subtitle.setVisible(bool(subtitle))
+        text.addWidget(self.subtitle)
+        lay.addLayout(text, 1)
+        self.actions = QHBoxLayout()
+        self.actions.setSpacing(8)
+        lay.addLayout(self.actions)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+
+    def add_action(self, w: QWidget) -> None:
+        self.actions.addWidget(w, 0, Qt.AlignmentFlag.AlignBottom)
+
+
+def severity_icon(severity: str, t: Tokens, size: int = 12) -> QIcon:
+    """Severity mark for tables. Info has no mark; colour is reserved for review/important."""
+    pm = QPixmap(QSize(size, size) * 2)
+    pm.setDevicePixelRatio(2)
+    pm.fill(Qt.GlobalColor.transparent)
+    if severity != "info":
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        color = {"high": t.error, "medium": t.warning, "low": t.text3}[severity]
+        d = 6 if severity != "low" else 5
+        rect = QRectF((size - d) / 2, (size - d) / 2, d, d)
+        if severity == "low":
+            p.setPen(QPen(QColor(color), 1.2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+        else:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(color))
+        p.drawEllipse(rect)
+        p.end()
+    return QIcon(pm)
+
+
+_ICON_CACHE: dict[tuple[int, ...], QIcon] = {}
+
+
+def app_icon(sizes: tuple[int, ...] = (16, 20, 24, 32, 48, 64)) -> QIcon:
+    """The standalone white monogram on a dark tile for Windows and the tray."""
+    if sizes in _ICON_CACHE:
+        return _ICON_CACHE[sizes]
+    icon = QIcon()
+    for s in sizes:
+        pm = QPixmap(s, s)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setBrush(QColor("#1D1D1F"))
+        p.setPen(Qt.PenStyle.NoPen)
+        radius = s * 0.22
+        tile = QRectF(0, 0, s, s)
+        p.drawRoundedRect(tile, radius, radius)
+        inset = s * 0.10
+        paint_icon_monogram(p, tile.adjusted(inset, inset, -inset, -inset))
+        p.end()
+        icon.addPixmap(pm)
+    _ICON_CACHE[sizes] = icon
+    return icon

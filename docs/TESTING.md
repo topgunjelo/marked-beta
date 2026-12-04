@@ -1,0 +1,131 @@
+# Testing
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest              # includes read-only live Windows tests
+.\.venv\Scripts\python.exe -m pytest -m "not windows"   # skip tests that read the real Event Log
+.\.venv\Scripts\ruff.exe check app tests scripts
+.\.venv\Scripts\python.exe scripts\perf_benchmark.py --events 100000
+.\.venv\Scripts\python.exe scripts\screenshots.py docs\screenshots --demo --narrow --data-dir C:\Users\Public\Documents\marked-demo-fresh
+```
+
+## Suites
+
+The November 2026 source review exercised a matched lock/unlock period, conflicting session IDs, a quiet case without findings, a missing event during case creation, a partial source read, clipboard selection, and a replaced report manifest. The UI tests cover keyboard selection of the period, stale export actions, and disabling and restarting session tracking. Use synthetic records and a temporary profile.
+
+One local benchmark used 100,000 synthetic events. Finding the last lock pair took 0.006 s, linking 50,000 reviewed events to a case took 0.672 s, and preparing its 50,000-event report snapshot took 9.995 s. These single-run timings include local machine load and do not measure case-view first paint.
+
+A separate Qt run opened a case containing every second event in a 100,000-event synthetic store. Opening the case and processing the offscreen paint events for its first 300 rows took 0.755 s. Selecting the next row with the keyboard and updating the inspector took 0.036 s. Fetching the next 300 rows took 0.428 s. These timings exclude fixture generation and physical display latency.
+
+On 24 November 2026 the fixture suite passed 227 tests in 97 seconds. Six live Windows tests were deselected. Four targeted case and lock-preset UI tests also passed with Qt scale factor 1.5. Ruff and the installed Python package dependency check passed. Demo captures covered six screens across both detail modes, themes and window widths. These results apply to the development source.
+
+| Suite | What it covers |
+|---|---|
+| `tests/unit/test_parsing.py` | Event XML parsing, 100 ns tick truncation, UTC storage, malformed XML |
+| `tests/unit/test_normalizer.py` | Logon types and background, failure reasons, hex PIDs, USB naming, out-of-scope devices, LRM stripping, hash and UID stability |
+| `tests/unit/test_rules.py` | Every rule, thresholds, windows, disabling, observer lock intervals, severity ordering |
+| `tests/unit/test_plain_language.py` | Simple-mode wording: every category, severity, source, source state and rule has plain words; a record of every (provider, event ID) marked collects plus every session-observer notification gets a plain description, meaning and limit; findings from a scenario that triggers all eight rules get plain titles, explanations and limits that stay honest (no scare words, limits kept); every investigation summary, gap and coverage sentence is rewritten; nothing stored changes; a jargon pattern (every collected event ID, provider, channel, SHA-256, logon, Modern Standby, USBSTOR …) never matches; event ID and plain-word search |
+| `tests/unit/test_repository.py` | Migrations, refusing newer schemas, deduplication, filters, wildcard escaping, paging, retention, cases, settings |
+| `tests/integration/test_collection.py` | Fake Event Log evaluating marked's XPath: lookback, incremental bookmarks, log clear, malformed records, a failing source, backfill dedupe, access denied, not installed |
+| `tests/integration/test_investigation_and_reports.py` | Scenarios: locked laptop with failures, sign-in, USB and a Downloads program; missing Security access; log retention gap; empty period; report export, manifest and tamper detection; CSV injection; case reports |
+| `tests/integration/test_windows_eventlog.py` | **Real** Windows Event Log: System is readable, every XPath marked builds is accepted, missing channels, Security access denied, end-to-end collection |
+| `tests/ui/test_shell_polish.py` | Sidebar expanded and collapsed, monogram reopening by mouse, Space and Enter, focus ring only for keyboard focus, hidden items out of the tab order, page, scroll, selection and unsaved text kept, remembered choice and automatic narrow-window collapse, no toolbar overlap at 900 px, logo context menu, drag and copy blocked while copying elsewhere works, emboss rendered crisply in both themes at 1x and 2x, splash fast, slow (hint appears, switches within 0.5 s of readiness), failure with retry, window-build failure with retry, quit, fade curve and duration, reduced motion, saved theme |
+| `tests/ui/test_simple_mode_ui.py` | Simple is the default and the choice survives a restart; switching updates Timeline columns and headers, the inspector, findings, Settings rules and Cases at once while keeping the page, selection, scroll position, the technical-details toggle and unsaved notes; event ID and plain-word search in Simple mode; JSON and CSV identical in both modes; every control in Settings is at least as wide as its text at 880 px, in both modes and with 1.5× text; number fields grow with the font; every push button in the window and its dialogs is outlined or primary (pixel check in both themes) with a pointer cursor, keyboard focus and a name; narrow Timeline filters move to their own line |
+| `tests/ui/test_ui.py` | pytest-qt: navigation by mouse and keyboard, theme switching, timeline search, inspector, bookmarks, background toggle, add-to-case, investigation → case → notes autosave, report creation, invalid input, close to tray |
+
+## Fixtures
+
+`tests/fixtures` builds synthetic records that are clearly labelled as fixtures (computer name
+`FIXTURE-PC`). Tests use temporary databases, and `MARKED_DATA_DIR` points at a temporary folder for
+the whole run. The real-log tests assert that no fixture record exists in a database built from real
+collection.
+
+## 0.1.3 UI and release checks
+
+On 22 Nov 2026 the full native Windows suite passed all 187 tests in 129.18 s, including the real Windows log integration tests. Ruff reported no findings. A demo investigation exported to both PDF variants produced four pages in each. Qt PDF text extraction confirmed that both included the technical evidence, checksum and rule ID sections, and that only the Simple PDF included the plain-language summary.
+
+The 19 Simple/Advanced UI checks passed on Windows with Qt screen scale set to 1 and scale factor set to 1.5. The suite exercises both themes and the 880-pixel-wide layout. At high scaling, the wide-layout test reserves the required logical width so the physical monitor cannot clamp the test window to the narrow breakpoint.
+
+The screenshot run produced 72 demo images, including the six main pages at 1320 × 840 and 880 × 640, in both themes and both detail levels. The before/after Rules and Privacy captures are in `screenshots/changes/`. Windows Event Log integration tests run separately from screenshot generation. The demo script disables the live session observer and requires a fresh database directory.
+
+## Earlier recorded runs
+
+- 21 Nov 2026, Windows 11 (build 26100), Python 3.14.7, PySide6 6.12.0: **144 passed** (`pytest -q`,
+  about 95–110 s). Ruff: no findings. Earlier, 115 passed three times in a row with no flaky results.
+- Real launches from source and from the installed build: the splash showed, the database migrated in
+  the background, and the window opened 1.5–1.7 s after launch from source (3.3 s first launch of the
+  installed build), with and without reduced motion.
+- **Mutation check.** Each of the 18 bugs fixed after the code audit and review was re-injected into a
+  throwaway copy of the code (for example: ignore a busy checkpoint, page with `OFFSET`, analyse the
+  oldest records, run retention on the UI thread). In every case the matching test failed. The audit's
+  own regression tests (`test_audit_fixes*.py`) also fail on the pre-fix code (15 of 18; the other
+  3 cover behaviour that was already correct).
+- These ran as a standard (non-admin) user, so the Security-log tests covered the *access denied* path.
+  Reading Security events, lock/unlock audit records and Sysmon has **not** been exercised on a machine
+  with those sources enabled.
+
+## 0.1.3 performance check
+
+On 22 Nov 2026, a fresh database of 100,000 synthetic events occupied 161 MB. The first page of 300 events took 1.5 ms, an event ID search took 102.4 ms, and a 24-hour investigation of 1,666 events took 29.6 ms. These are single-run timings on the development PC.
+
+## Earlier performance measurements (100,000 synthetic records)
+
+Measured with `scripts/perf_benchmark.py` on an Intel Core (Family 6 Model 140) laptop, Windows 11,
+Python 3.14.7. The database was 161 MB on disk.
+
+| Operation | Time (ms) | Result |
+|---|---:|---|
+| Insert (batches of 5,000) | 7,385 | 100,000 inserted |
+| Insert again (duplicates) | 921 | 0 new of 20,000 |
+| Count all | 5.9 | 100,000 |
+| First timeline page (300, newest) | 2.1 | 300 rows |
+| Timeline page at offset 50,000 | 5.8 | 300 rows |
+| Category filter, last 7 days | 0.4 | 972 |
+| Text search over all records | 158.8 | 8,334 matches |
+| Event ID search | 151.1 | 16,666 matches |
+| Load 7 days for analysis | 321.0 | 11,666 records |
+| Run all rules over 7 days | 21.7 | 3 findings |
+| Investigate 24 hours, end to end | 43.9 | 1,666 records |
+| Timeline model refresh / 10 more pages | 10.8 / 69.1 | 300 / 3,300 loaded |
+| Timeline new/removed check (every monitor pass) | 10.4 | — |
+
+The first benchmark run showed the rules taking **1,758 ms** over 7 days, because *Activity while
+locked* rescanned every record for every lock interval. It now uses bisection, which brought it to
+18 ms. A first version of the new/removed check filtered on `id <= snapshot`, which made SQLite
+scan the whole table (157 ms per refresh). It now combines an indexed count with an id-range count
+(10 ms). This historical benchmark used a `LIKE` scan. The 0.1.5 results below cover indexed search.
+
+Real collection on the development machine (non-admin): first pass 562 records in about 0.9 s, and an
+incremental pass with nothing new in about 0.7 s (mostly source probing).
+
+## 0.1.4 verification
+
+On Windows on 23 November 2026, 189 tests passed in the full run. The subsequent 150% scale run passed all 22 detail-mode UI tests, including the additional missing/empty/zero comparison test. Ruff passed. Fixture captures cover the evidence source section at 880 and 1320 logical pixels in both themes and the comparison dialog in both themes.
+
+The installer and portable ZIP matched the release manifest. Launching the extracted executable from a separate working directory opened the Marked main window and exited cleanly. The installer version metadata reads 0.1.4. An in-place upgrade was not exercised.
+
+## 0.1.5 verification
+
+Final Windows acceptance run at 150% scaling: **211 passed in 95.78 seconds**. Ruff passed for `app`, `tests` and `scripts`. Demo captures cover both themes and detail modes at 1320 and 880 logical pixels.
+
+The packaged collector imported 80 accessible events in an isolated one-day check. The System log was readable, Security returned access denied, and Sysmon was absent. The process returned its documented partial-access exit code of 2.
+
+The Windows suite covers wheel input with and without focus, live report preferences and draft overrides, selected-period imports, stored case gaps, comparison across searches, clearing an empty inspector, first investigation, logo interaction, and clickable rail destinations. Tests use temporary profiles. Native Windows checks read accessible event channels. A subscription test opens a real System subscription and signals its native wait handle with a simulated batch. Five channels accepted subscriptions on this machine. Security required additional permissions and Sysmon was absent.
+
+The 200,000-event synthetic benchmark used SQLite 3.50.4. Its first 300-row Timeline page took 3.7 ms. The initial full text count took 839 ms and matched 16,667 events. Building the trigram index took 4.14 s on the same database. The indexed count took 122 ms and returned the same matches. Event ID search returned 33,334 matches in 143 ms after indexing versus 530 ms in the original run. These single-run numbers include cache and concurrent load effects. They are local observations.
+
+The packaged portable 0.1.4 and 0.1.5 executables both opened and closed normally outside the repository using one isolated profile. Upgrading that profile preserved its case note, recovered a legacy coverage gap and retained the original evidence checksum.
+
+
+## Local candidate 0.1.6
+
+Run `python -m pytest -q -m "not windows"` for the isolated-profile suite on native Windows Qt. The six tests tagged `windows` read live Windows logs and require a separately authorized field-validation environment. The fixture suite still exercises local Windows named-pipe APIs. Its transport test replaces the UAC launch with a standard-user writer that sends fixed bytes.
+
+The preservation suite covers case notes, source gaps, original XML hashes, recovery in a new database, mismatched local identities, modified same-ID evidence, wrong keys, interrupted writes and retention of the preceding verified copy. Browser tests use a closed synthetic Chrome WAL database, compare the input bytes after reading, and check selected and excluded domains across PDF, CSV and JSON. Qt tests exercise cancellation from all five protected controls and resuming a Timeline view with a removed comparison pin.
+
+The 150% Qt demo capture generated 72 screenshots for both themes, detail levels, standard and narrow layouts. A visual spot check covered the narrow investigation, case actions, report privacy options and Settings privacy controls. These tests use fixture evidence. Actual Windows Hello and UAC prompts, signing, install-over-prior-version and usability with first-time participants are separate release gates.
+
+The final native Qt fixture run passed **241 tests**, with six live-log tests deselected. Ruff passed for `app`, `tests` and `scripts`. One source-wording regression produced by a confirmed log-clear observation was caught during development and passed on the final run. The screenshot spot check preceded the final security-action label and log-clear wording changes.
+
+On this Windows machine, a 100,000-event synthetic benchmark returned the newest 300 rows in 2.4 ms. Reviewing 24 hours (1,666 events) took 128.5 ms. The full text count took 406.9 ms. These are single-run timings with other validation work in progress.
+
+The frozen executable reported product and file version 0.1.6. From a directory outside the repository, its version command exited successfully. With a deliberately invalid, disposable database, it created its native Marked window and reached the startup error handler. Normal investigation workflows were exercised with synthetic evidence in the source application. The shipped installer pair still needs the disposable-account lifecycle test.

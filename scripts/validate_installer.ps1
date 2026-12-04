@@ -1,0 +1,60 @@
+<# Run in a fresh disposable Windows test account. Exercises the actual per-user installers.
+   Supply the SHA-256 digests from the release you intend to validate. #>
+param(
+    [Parameter(Mandatory)][string]$PreviousInstaller,
+    [Parameter(Mandatory)][string]$PreviousSHA256,
+    [Parameter(Mandatory)][string]$CandidateInstaller,
+    [Parameter(Mandatory)][string]$CandidateSHA256,
+    [switch]$DisposableAccount
+)
+$ErrorActionPreference = 'Stop'
+if (-not $DisposableAccount) { throw 'Use a disposable Windows account and pass -DisposableAccount.' }
+$appDir = Join-Path $env:LOCALAPPDATA 'Programs\marked'
+$profileDir = Join-Path $env:LOCALAPPDATA 'marked'
+$uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{5B6F2E0C-8E43-4C5E-9B1D-6A4F3E1C7D20}_is1'
+if ((Test-Path -LiteralPath $appDir) -or (Test-Path -LiteralPath $profileDir) -or
+    (Test-Path -LiteralPath $uninstallKey) -or (Get-Process marked -ErrorAction SilentlyContinue)) {
+    throw 'This test requires an account without an existing Marked installation, data or running instance.'
+}
+
+function Confirm-Artifact([string]$File, [string]$Digest) {
+    if ($Digest -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $File).Hash -ne $Digest) {
+        throw "Installer checksum mismatch for $File"
+    }
+}
+function Invoke-Setup([string]$File) {
+    $result = Start-Process -FilePath (Resolve-Path -LiteralPath $File).Path -WindowStyle Hidden -Wait -PassThru -ArgumentList @(
+        '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOCLOSEAPPLICATIONS'
+    )
+    if ($result.ExitCode -ne 0) { throw "Setup exited with $($result.ExitCode)." }
+}
+function Confirm-Version([string]$Expected) {
+    $display = (Get-ItemProperty -LiteralPath $uninstallKey).DisplayVersion
+    if ($display -ne $Expected -or -not (Test-Path -LiteralPath (Join-Path $appDir 'marked.exe'))) {
+        throw "Expected installed version $Expected, found $display."
+    }
+}
+
+Confirm-Artifact $PreviousInstaller $PreviousSHA256
+Confirm-Artifact $CandidateInstaller $CandidateSHA256
+Invoke-Setup $PreviousInstaller
+Confirm-Version '0.1.5'
+New-Item -ItemType Directory -Path $profileDir | Out-Null
+$fixture = Join-Path $profileDir 'fixture-note.txt'
+$note = [guid]::NewGuid().ToString()
+Set-Content -LiteralPath $fixture -Value $note
+Invoke-Setup $CandidateInstaller
+Confirm-Version '0.1.6'
+if ((Get-Item -LiteralPath (Join-Path $appDir 'marked.exe')).VersionInfo.ProductVersion -ne '0.1.6') {
+    throw 'Installed executable version mismatch.'
+}
+Invoke-Setup $PreviousInstaller
+Confirm-Version '0.1.5'
+Invoke-Setup $CandidateInstaller
+Confirm-Version '0.1.6'
+Invoke-Setup (Join-Path $appDir 'unins000.exe')
+if ((Test-Path -LiteralPath $uninstallKey) -or (Test-Path -LiteralPath (Join-Path $appDir 'marked.exe'))) {
+    throw 'Uninstaller left the application or its uninstall entry.'
+}
+if ((Get-Content -LiteralPath $fixture) -ne $note) { throw 'Installer lifecycle altered the fixture profile.' }
+Write-Output 'Installer upgrade, binary rollback, reinstall and uninstall preserved the fixture file.'
