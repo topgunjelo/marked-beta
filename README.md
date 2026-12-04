@@ -1,19 +1,21 @@
-# Marked
+# Marked (beta)
 
-**What happened on my computer, and what evidence supports it?**
+**Left your laptop alone? See what Windows recorded while you were away.**
 
-Marked is a Windows desktop app for personal digital forensics. It reads the activity records Windows
-already keeps (sign-ins, locking, startups and shutdowns, sleep and wake, USB devices, new services and,
-where enabled, program starts) and puts them on one searchable timeline. It explains each record in
-plain language and reconstructs any period you choose, such as the two hours your laptop sat
-unattended. Every finding links back to the original records and says what it cannot prove.
+Say you locked your laptop before class. When you get back, open Marked and review just that stretch of time. You might see failed sign-ins, a restart, a USB device Windows noticed, or a program start if Windows recorded it.
 
-By default Marked speaks plainly ("Someone tried to sign in as alex with the wrong password"). If you
-want event IDs, log names, raw XML and checksums, switch to *Advanced* in *Settings > How much detail*.
+Marked turns those records into a short explanation you can check. **“Six failed sign-ins”** takes you straight to the six records behind it. If Marked couldn’t read sign-in history for that period, it shows the gap. That helps you tell the difference between an empty timeline and a missing source.
 
-Everything stays on your computer. There is no account, cloud service or telemetry.
+## Try it in a few minutes
 
-**In the current source**, open **Investigate → Last lock to unlock** to use recorded times when you cannot remember exactly when you left. Review the first coverage gap beside the findings. **Save as case** keeps the reviewed events even when nothing triggered a rule. For new reports, **Check file fingerprints** compares the export against a receipt kept in Marked. An independent backup is still needed for recovery if the local database is lost. Use **Preserve this period** to create an encrypted recovery copy. In **Cases → Verify or restore**, a recovery key opens the copy even in a new profile.
+1. [Download the Windows 11 x64 beta](https://github.com/topgunjelo/marked-beta/releases/tag/v0.1.6-beta) and run `marked-0.1.6-setup.exe`. The beta installer is unsigned.
+2. Open **Overview → Check for new activity**. Leave **Start monitoring** on if you want Marked to keep checking while it runs.
+3. Go to **Investigate**. Pick **Last lock to unlock** if a recorded pair is available, or set the times yourself. Then click **Investigate**.
+4. Open the supporting events under a finding and check the coverage notes. Choose **Save as case** to keep the review and add your own notes, or **Create report** to share a copy.
+
+Use **Timeline** if you already know what to look for. Filter by time, account, program, or activity type. In **Advanced**, you can compare two records side by side and inspect the original Windows data.
+
+Your activity stays on your computer. For a case you want to keep even if the laptop is reset or lost, use **Preserve this period** and save the encrypted copy and its recovery key separately.
 
 ![Timeline in light mode](docs/screenshots/light-timeline.png)
 ![Investigation in dark mode](docs/screenshots/dark-investigate.png)
@@ -53,7 +55,7 @@ about a real machine (`scripts/screenshots.py --demo --narrow`).
 
 ## Install
 
-Version 0.1.6 is a local test build. Quit any running copy from its tray menu, run `marked-0.1.6-setup.exe`, then open **Marked** from Start. Check the version under **Settings > About**. It installs
+Download version 0.1.6 from the [Windows beta release](https://github.com/topgunjelo/marked-beta/releases/tag/v0.1.6-beta). Quit any running copy from its tray menu, run `marked-0.1.6-setup.exe`, then open **Marked** from Start. Check the version under **Settings > About**. It installs
 for your Windows account only, so no administrator rights are needed. The build is not code-signed
 yet. Windows may show a SmartScreen warning. Verify the installer against the checksum supplied by your trusted distributor. For portable use, extract the entire ZIP and open `marked.exe` inside it.
 
