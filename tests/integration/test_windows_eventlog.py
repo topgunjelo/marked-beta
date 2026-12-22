@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import sys
+from contextlib import closing
 from datetime import timedelta
 
 import pytest
@@ -14,7 +15,8 @@ from app.forensics.parsers.event_xml import parse_event_xml
 from app.forensics.sources import SOURCE_SPECS
 from app.models.source import SourceState
 from app.services.collection import CollectionService
-from app.storage.repository import EventFilter
+from app.storage.db import open_database
+from app.storage.repository import EventFilter, Repository
 
 pytestmark = [pytest.mark.windows, pytest.mark.skipif(sys.platform != "win32", reason="needs Windows")]
 
@@ -93,7 +95,17 @@ def test_security_log_without_rights_is_access_denied_with_a_clear_message():
     assert "permissions" in detail
 
 
-def test_real_collection_end_to_end(repo):
+@pytest.fixture
+def live_repo():
+    """Keep live Windows records out of pytest's retained temporary directories."""
+    with closing(open_database(":memory:")) as conn:
+        conn.execute("PRAGMA temp_store=MEMORY")
+        assert conn.execute("PRAGMA database_list").fetchone()["file"] == ""
+        yield Repository(conn)
+
+
+def test_real_collection_end_to_end(live_repo):
+    repo = live_repo
     svc = CollectionService(repo, lookback_days=7)
     first = svc.collect()
     assert first.ok

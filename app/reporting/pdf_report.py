@@ -118,6 +118,12 @@ def build_pdf(data: ReportData, path: Path, checksums: dict[str, str] | None = N
         story += [Spacer(1, 3), p("— " + gap, "smallmuted")]
 
     story.append(p("Findings", "h2"))
+    missing = set(data.missing_references())
+    if missing:
+        message = f"Missing supporting records: {len(missing):,}."
+        if "report.json" in (checksums or {}):
+            message += " See the JSON report for the list of missing IDs."
+        story.append(p(message, "smallmuted"))
     if not data.findings:
         story.append(p("No rule produced a finding for this evidence. This is not proof that nothing happened."))
     for f in data.findings:
@@ -130,7 +136,8 @@ def build_pdf(data: ReportData, path: Path, checksums: dict[str, str] | None = N
             block.append(p("Limits: " + f.limitations, "smallmuted"))
         if f.review:
             block.append(p("Suggested review: " + f.review, "smallmuted"))
-        block.append(p("Supporting records: " + ", ".join(u[:12] for u in f.event_uids[:24])
+        block.append(p("Supporting records: " + ", ".join(
+            u[:12] + (" (unavailable)" if u in missing else "") for u in f.event_uids[:24])
                        + (f" and {len(f.event_uids) - 24} more" if len(f.event_uids) > 24 else ""), "monomuted"))
         block.append(Spacer(1, 8))
         story.append(KeepTogether(block))

@@ -15,6 +15,7 @@ DEFAULTS: dict = {
     "monitor_interval_seconds": 60,
     "lookback_days": 30,
     "close_to_tray": True,
+    "view_lock_enabled": False,  # Require fresh Windows verification before showing the workspace.
     "tray_notice_shown": False,
     "retention_days": 0,  # 0 = keep everything
     "report_include_computer": True,

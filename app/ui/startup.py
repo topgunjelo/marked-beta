@@ -225,7 +225,15 @@ class Startup(QObject):
         self.splash.finish()
         log.info("Main window ready %.0f ms after launch (attempt %d)", (time.perf_counter() - self._t0) * 1000,
                  self.attempts)
-        self.ready.emit(window)
+        # Startup consumers can open recovery and onboarding dialogs. Wait for the first unlock.
+        guard = getattr(window, "view_lock", None)
+        if guard and guard.locked:
+            guard.unlocked.connect(self._first_unlock, Qt.ConnectionType.SingleShotConnection)
+        else:
+            self.ready.emit(window)
+
+    def _first_unlock(self) -> None:
+        self.ready.emit(self.window)
 
     def _fail(self, message: str) -> None:
         self.splash.show_error(

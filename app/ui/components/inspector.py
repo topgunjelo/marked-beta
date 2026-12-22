@@ -68,6 +68,7 @@ class Inspector(QWidget):
         super().__init__(parent)
         self.ctx = ctx
         self.current: Event | None = None
+        self.case_id: str | None = None
         self.simple = ctx.simple
         self.timeline = timeline
         self._rows: list[tuple[str, str]] = []
@@ -228,7 +229,7 @@ class Inspector(QWidget):
 
     def show_event(self, event: Event | None) -> None:
         if event is not None and not event.raw_event:
-            event = self.ctx.repo.get_event(event.event_uid) or event  # list rows omit raw payloads
+            event = self.ctx.repo.get_event(event.event_uid, case_id=self.case_id) or event
         self.current = event
         self.empty.setVisible(event is None)
         self.scroll.setVisible(event is not None)

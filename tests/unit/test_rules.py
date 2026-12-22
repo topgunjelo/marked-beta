@@ -1,7 +1,7 @@
 from app.forensics.collectors.session_observer import build_event
 from app.forensics.rules.engine import evaluate
 from app.models.event import Severity
-from tests.fixtures import BASE, boot, cleared, failed, lock, logon, process, service, usb
+from tests.fixtures import BASE, SEC, boot, cleared, failed, lock, logon, make, process, service, usb
 
 
 def ids(findings):
@@ -35,6 +35,34 @@ def test_success_after_failures_links_all_supporting_records():
     assert "does not show that the account was compromised" in f.limitations
 
 
+def test_sign_in_rules_do_not_link_names_across_domains():
+    failures = [failed(i) for i in range(3)]
+    other = {"TargetUserName": "alex", "TargetDomainName": "OTHER", "LogonType": 2}
+    events = failures + [make(SEC, 4625, i, other) for i in (3, 4)] + [make(SEC, 4624, 5, other)]
+    assert ids(evaluate(events)) == []
+    success = logon(6, user="ALEX")
+    finding, = evaluate([*events, success])
+    assert finding.rule_id == "R002"
+    assert finding.event_uids == [e.event_uid for e in [*failures, success]]
+
+
+def test_unknown_or_conflicting_identities_do_not_imply_the_same_account():
+    for name in ("-", "", "unknown"):
+        assert not evaluate([failed(i, user=name) for i in range(5)] + [logon(6, user=name)])
+
+    def account(sid):
+        return {"TargetUserName": "alex", "TargetDomainName": "FIXTURE", "LogonType": 2,
+                "TargetUserSid": sid}
+
+    first = [make(SEC, 4625, i, account("S-1-5-21-1-2-3-1001")) for i in range(3)]
+    second = account("S-1-5-21-1-2-3-1002")
+    assert not evaluate(first + [make(SEC, 4625, i, second) for i in (3, 4)] + [make(SEC, 4624, 5, second)])
+    # Failed attempts can have a null SID even when the successful sign-in has one.
+    failures = [make(SEC, 4625, i, account("S-1-0-0")) for i in range(3)]
+    assert ids(evaluate(failures + [make(SEC, 4624, 30, second)])) == ["R002"]
+    assert not evaluate(failures + [make(SEC, 4624, 31, second)])
+
+
 def test_service_logon_after_failures_is_not_flagged():
     events = [failed(0), failed(1), failed(2), logon(3, logon_type=5)]
     assert "R002" not in ids(evaluate(events))
@@ -45,6 +73,14 @@ def test_log_cleared_is_important():
     assert f.rule_id == "R003" and f.severity == Severity.HIGH
 
 
+def test_rules_never_join_activity_from_different_computers():
+    failures = [failed(i) for i in range(3)]
+    for event in failures:
+        event.computer = "SECOND-PC"
+    events = [lock(-1), *failures, lock(3, locked=False), logon(4)]
+    assert ids(evaluate(events)) == []
+
+
 def test_activity_while_locked_ignores_background():
     events = [lock(0), logon(10, user="SYSTEM", logon_type=5), process(20, r"C:\Windows\notepad.exe"), lock(30, locked=False)]
     f = next(f for f in evaluate(events) if f.rule_id == "R004")
@@ -53,8 +89,10 @@ def test_activity_while_locked_ignores_background():
     assert "does not mean a person used the computer" in f.limitations
 
 
-def test_marked_observer_events_define_lock_intervals():
+def test_marked_observer_events_define_lock_intervals(monkeypatch):
     from datetime import timedelta
+    # The observer and the USB fixture must describe the same PC.
+    monkeypatch.setattr("app.forensics.collectors.session_observer.platform.node", lambda: "FIXTURE-PC")
     lock_obs = build_event(7, 1, BASE)
     unlock_obs = build_event(8, 1, BASE + timedelta(hours=2))
     events = [lock_obs, usb(30), unlock_obs]

@@ -14,14 +14,17 @@ from app.forensics.collectors import eventlog
 from app.forensics.normalization.normalizer import normalize
 from app.forensics.parsers.event_xml import EventParseError, parse_event_xml
 from app.forensics.sources import SECURITY, SOURCE_SPECS
+from app.models.source import SourceState, SourceStatus
 from app.services.preferences import Preferences
-from app.storage.repository import Repository
+from app.storage.repository import EvidenceConflict, Repository
 
 MAX_RECORD = 1024 * 1024
 MAX_BYTES = 64 * 1024 * 1024
 MAX_RECORDS = 5000
 SPECS = tuple(s for s in SOURCE_SPECS if s.channel == SECURITY)
 ALLOWED = {(s.provider, eid) for s in SPECS for eid in s.event_ids}
+NO_READER = ("Windows denied access. The optional Marked Security Reader is not installed and is not included "
+             "in this beta. Ask the PC administrator about read access, or review the activity already available.")
 
 
 def _trusted_reader() -> Path:
@@ -165,7 +168,25 @@ def _read_current(days: int):
             yield xml
 
 
-def run_elevated_collection(repo: Repository) -> tuple[bool, str]:
+def check_import_access(repo: Repository) -> tuple[bool, str]:
+    """Return whether the reader needs explicit consent and any reason to stop before prompting."""
+    state, detail, oldest = eventlog.probe_channel(SECURITY)
+    repo.save_source_status(SourceStatus("security", "Windows Security log", SECURITY, state, detail, oldest))
+    if state in (SourceState.AVAILABLE, SourceState.EMPTY):
+        return False, ""
+    if state != SourceState.ACCESS_DENIED:
+        return False, detail or "Windows sign-in history is unavailable. Check this source again later."
+    try:
+        _trusted_reader()
+    except FileNotFoundError:
+        return False, NO_READER
+    except Exception:
+        return False, ("Marked could not verify the optional Security Reader. Ask the PC administrator to check "
+                       "its installation. No permission request was sent.")
+    return True, ""
+
+
+def run_elevated_collection(repo: Repository, *, allow_reader: bool = False) -> tuple[bool, str]:
     """Prefer current permissions. Record partial progress in the caller's database only."""
     days = max(1, min(365, int(Preferences(repo).get("lookback_days"))))
     batch = []
@@ -173,12 +194,12 @@ def run_elevated_collection(repo: Repository) -> tuple[bool, str]:
     error = ""
 
     def flush():
-        nonlocal total, signins
-        count = repo.insert_events(e for e in batch if e.event_id in (4624, 4625))
+        nonlocal total, signins, batch
+        pending, batch = batch, []
+        count = repo.insert_events(e for e in pending if e.event_id in (4624, 4625))
         signins += count
         total += count
-        total += repo.insert_events(e for e in batch if e.event_id not in (4624, 4625))
-        batch.clear()
+        total += repo.insert_events(e for e in pending if e.event_id not in (4624, 4625))
 
     def consume(records):
         nonlocal skipped
@@ -205,12 +226,17 @@ def run_elevated_collection(repo: Repository) -> tuple[bool, str]:
         except eventlog.EventLogUnavailable as exc:
             if exc.winerror != 5:
                 raise
+            if not allow_reader:
+                raise PermissionError("Windows access changed. Check sign-in access again in Settings.") from exc
             consume(_frames(_native_chunks(days)))
     except FileNotFoundError:
-        error = "Install the optional Marked Security Reader with administrator approval to read this log."
+        error = NO_READER
     except Exception as exc:
         error = "Windows verification was cancelled." if getattr(exc, "winerror", 0) == 1223 else str(exc)
-    flush()
+    try:
+        flush()
+    except EvidenceConflict as exc:
+        error = str(exc)
     repo.set_setting("last_admin_import", {
         "id": uuid.uuid4().hex, "finished_at": to_utc_iso(utc_now()), "new_signins": signins,
         "total": total, "security_error": error, "partial": bool(error or skipped),

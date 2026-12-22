@@ -12,13 +12,12 @@ from app.forensics.collectors.session_observer import coverage_within
 from app.forensics.correlation.timeline import (
     Interval,
     lock_boundaries,
-    lock_intervals,
-    session_break,
+    review_locks,
     standby_intervals,
 )
 from app.forensics.normalization.normalizer import HUMAN_LOGON_TYPES
 from app.forensics.rules import engine
-from app.forensics.sources import EVIDENCE_SOURCES, OBSERVER, SECURITY, SECURITY_AUDITING
+from app.forensics.sources import EVIDENCE_SOURCES, OBSERVER, SECURITY, SECURITY_AUDITING, SYSMON
 from app.models.event import Category, Event
 from app.models.finding import Finding
 from app.models.source import SourceState
@@ -53,6 +52,7 @@ class InvestigationResult:
     collection_notes: list[str] = field(default_factory=list)
 
     browser_visits: list[Visit] = field(default_factory=list)
+    activity: dict[str, str] = field(default_factory=dict)
 
     @property
     def notable_events(self) -> list[Event]:
@@ -76,11 +76,16 @@ class InvestigationService:
         """Find the newest completed pair among recent saved session boundaries from each source."""
         pairs = []
         with self.repo.read_snapshot():
-            for channel, ids, lock, unlock, session_field in (
+            sources = (
                 (SECURITY, (4800, 4801), 4800, 4801, "TargetLogonId"),
                 (OBSERVER, tuple(range(1, 9)), 7, 8, "session_id"),
-            ):
-                events = self.repo.load_events(EventFilter(channels={channel}, event_ids=ids), limit=128, newest=True)
+            )
+            recent = {channel: self.repo.load_events(EventFilter(channels={channel}, event_ids=ids),
+                                                     limit=128, newest=True) for channel, ids, *_ in sources}
+            combined = sorted((e for rows in recent.values() for e in rows), key=lambda e: e.timestamp)
+            valid = {(iv.start_uid, iv.end_uid) for iv in review_locks(combined)[0]}
+            for channel, _, lock, unlock, session_field in sources:
+                events = recent[channel]
                 for after, before in pairwise(reversed(events)):
                     session = before.fields.get(session_field)
                     if (before.event_id == lock and after.event_id == unlock and before.timestamp < after.timestamp
@@ -89,13 +94,13 @@ class InvestigationService:
                             and before.account and before.account == after.account
                             and session not in (None, "", "-") and session == after.fields.get(session_field)):
                         boots = self.repo.conn.execute(
-                            "SELECT 1 FROM events WHERE computer=? "
+                            "SELECT 1 FROM events WHERE restored_only=0 AND computer=? "
                             "AND ((provider='Microsoft-Windows-Kernel-General' AND event_id IN (1,12)) OR "
                             "(provider='Microsoft-Windows-Kernel-Power' AND event_id=41) OR "
                             "(provider='Microsoft-Windows-Security-Auditing' AND event_id=4616)) "
                             "AND timestamp_utc BETWEEN ? AND ? LIMIT 1",
                             (before.computer, before.to_row()["timestamp_utc"], after.to_row()["timestamp_utc"])).fetchone()
-                        if boots or session_break(before, after):
+                        if boots or (before.event_uid, after.event_uid) not in valid:
                             continue
                         pairs.append((before, after))
                         break
@@ -125,19 +130,25 @@ class InvestigationService:
         truncated = len(events) > MAX_EVENTS
         events = events[:MAX_EVENTS]
         findings = engine.evaluate(events, self.rule_config)
-        coverage, gaps, level = self._coverage(events, start, end)
+        coverage, gaps, level, activity = self._coverage(events, start, end)
         observed = self.repo.observations(start, end)
+        warning = self.repo.legacy_restore_warning(start, end)
+        if warning:
+            gaps.insert(0, warning)
         if len(observed) > 120:
             gaps.append("More than 120 source observations overlap this period. Choose a shorter period to see the rest.")
         for row in observed[:120]:
+            if row["kind"] == "legacy_restore":
+                continue
             gaps.append(f"{row['source_key']} · {row['kind']} · {row['start_utc']} to {row['end_utc']}. "
                         f"{row['detail']} Observed {row['observed_utc']}.")
         if any(row["provenance"] == "legacy_uptime" for row in self.repo.span_details(start, end)):
             gaps.append("An older Marked version recorded app uptime here. Session tracking coverage is unknown.")
-        locked = lock_intervals(events)
-        ambiguous_locks = not locked and bool(lock_boundaries(events))
+        locked, ambiguous_locks = review_locks(events)
         if ambiguous_locks:
-            gaps.append("Lock and unlock records have different session details or an intervening restart or clock change. A single locked period cannot be established.")
+            gaps.append("Lock and unlock records have different session details, are incomplete, overlap or cross "
+                        "a restart or clock change. "
+                        "Marked skipped the uncertain intervals.")
         standby = standby_intervals(events)
         gaps.extend(collection_gaps or ())
         if truncated:
@@ -148,11 +159,11 @@ class InvestigationService:
         summary = self._summary(events, findings, locked, standby, start, end, level)
         gaps = list(dict.fromkeys(gaps))
         return InvestigationResult(start, end, events, findings, coverage, summary, gaps, locked, standby, level,
-                                   truncated, list(collection_notes or []))
+                                   truncated, list(collection_notes or []), activity=activity)
 
     # --- coverage -------------------------------------------------------------------------------
 
-    def _coverage(self, events: list[Event], start: datetime, end: datetime) -> tuple[list[CoverageLine], list[str], str]:
+    def _coverage(self, events: list[Event], start: datetime, end: datetime) -> tuple[list[CoverageLine], list[str], str, dict[str, str]]:
         statuses = self.repo.source_statuses()
         per_channel: dict[str, int] = {}
         ranges = {}
@@ -178,7 +189,7 @@ class InvestigationService:
                 else:
                     state = SourceState.AVAILABLE
                     note = f"Marked was running for {_duration(watched)} of this {_duration(total)} period."
-                    if observer_share < 0.95:
+                    if observer_share < 1:
                         gaps.append(f"Marked was running for only {_duration(watched)} of the period; its own "
                                     "lock/unlock observations cover only that time.")
                 spans = self.repo.observer_spans(start, end)
@@ -208,13 +219,12 @@ class InvestigationService:
                     gaps.append(f"The start of the {src.name} history could not be verified for this period.")
                 if src.channel == SECURITY:
                     security_partial |= oldest is not None and oldest <= end
-                    note = self._security_audit_note(note, gaps)
             elif state == SourceState.ACCESS_DENIED:
                 if count:
-                    note = ("Records from an earlier collection with administrator rights are included. "
-                            "Newer records need permission again.")
-                gaps.append(f"The {src.name} could not be read just now. Missing from it: "
-                            f"{src.covers[0].lower() + src.covers[1:]}")
+                    note = "Previously saved events are included. Current access is unavailable."
+                    gaps.append(f"The {src.name} could not be read just now. Previously saved events are included.")
+                else:
+                    gaps.append(f"The {src.name} could not be read just now. Check access in Settings.")
             elif state == SourceState.NOT_INSTALLED and src.optional:
                 note = "Optional. Not installed on this computer."
             elif state == SourceState.UNKNOWN:
@@ -229,30 +239,52 @@ class InvestigationService:
                 note += f" Saved records in this period span {format_local(first)} to {format_local(last)}."
             lines.append(CoverageLine(src.key, src.name, state, note, count))
 
-        if core_full and observer_share >= 0.95:
+        # Only use evidence in this review. A historical event elsewhere in the
+        # database does not establish audit policy or coverage in this period.
+        by_key = {line.source_key: line for line in lines}
+        signins = sum(e.channel == SECURITY and e.event_id in (4624, 4625) for e in events)
+        programs = sum(e.channel == SECURITY and e.event_id == 4688 for e in events)
+        sysmon = sum(e.channel == SYSMON and e.event_id == 1 for e in events)
+        locks = len(lock_boundaries(events))
+        devices = sum(e.category == Category.DEVICE for e in events)
+
+        def status(count: int, *keys: str) -> str:
+            states = {by_key[key].state for key in keys}
+            readable = bool(states & {SourceState.AVAILABLE, SourceState.EMPTY})
+            if count:
+                text = f"Saved {count:,}"
+                if not readable:
+                    text += " · current access unavailable" if states != {SourceState.UNKNOWN} else " · access unchecked"
+                return text
+            if states == {SourceState.UNKNOWN}:
+                return "Not checked"
+            return "No saved matches" if readable else "Unavailable"
+
+        program_sources = []
+        if programs:
+            program_sources.append("Windows")
+        if sysmon:
+            program_sources.append("Sysmon")
+        tracking = "full period" if observer_share >= 1 else "part of this period" if observer_share else "no saved time"
+        activity = {
+            "Sign-in attempts": status(signins, "security"),
+            "Lock and unlock": status(locks, "security", "observer") + f" · Marked tracking: {tracking}",
+            "Programs started": status(programs + sysmon, "security", "sysmon")
+                                + (" · " + " and ".join(program_sources) if program_sources else ""),
+            "USB and devices": status(devices, "devices", "storage"),
+        }
+        if by_key["security"].state == SourceState.AVAILABLE:
+            if not signins:
+                gaps.append("No sign-in attempts were found in the selected period. Sign-in auditing is unverified.")
+            if not programs and not sysmon:
+                gaps.append("No program starts were found in the selected period. Process auditing is unverified.")
+        if core_full and observer_share >= 1 and signins and (programs or sysmon):
             level = "Broad"
         elif security_partial or observer_share > 0:
             level = "Partial"
         else:
             level = "Limited"
-        return lines, gaps, level
-
-    def _security_audit_note(self, note: str, gaps: list[str]) -> str:
-        def ever(event_id: int) -> bool:
-            return self.repo.conn.execute(
-                "SELECT 1 FROM events WHERE channel = ? AND event_id = ? LIMIT 1", (SECURITY, event_id)
-            ).fetchone() is not None
-
-        extra = []
-        if not ever(4800):
-            extra.append("no lock records have ever been collected ('Audit Other Logon/Logoff Events' may be off)")
-            gaps.append("No workstation lock records exist in the Security log, which usually means the "
-                        "'Audit Other Logon/Logoff Events' policy is disabled.")
-        if not ever(4688):
-            extra.append("no process creation records ('Audit Process Creation' may be off)")
-            gaps.append("No process creation records exist, which usually means 'Audit Process Creation' is "
-                        "disabled. Program launches cannot be reviewed without it or Sysmon.")
-        return note + (" Note: " + "; ".join(extra) + "." if extra else "")
+        return lines, gaps, level, activity
 
     # --- narrative ------------------------------------------------------------------------------
 

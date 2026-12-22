@@ -11,9 +11,148 @@ from app.services import elevation, recovery
 from app.services.investigation import InvestigationService
 from app.services.reports import data_from_case
 from app.storage.db import open_database
-from app.storage.repository import Repository
+from app.storage.repository import EventFilter, Repository
 from app.ui.components.app_starts import group_starts
 from tests.fixtures import BASE, failed, process
+
+
+@pytest.mark.parametrize("host", ["FIXTURE-PC", "SECOND-PC"])
+def test_restored_evidence_stays_in_its_case_even_on_same_named_pc(repo, tmp_path, host, monkeypatch):
+    from contextlib import closing
+
+    from app.forensics.normalization.normalizer import normalize
+    from app.forensics.parsers.event_xml import parse_event_xml
+    from tests.fixtures import lock, logon
+
+    end = BASE + timedelta(hours=1)
+    with closing(open_database(tmp_path / "origin.db")) as conn:
+        origin = Repository(conn)
+        events = [lock(0), failed(1), failed(2), failed(3), lock(4, locked=False)]
+        origin.insert_events(normalize(parse_event_xml(e.raw_event.replace("FIXTURE-PC", host))) for e in events)
+        review = InvestigationService(origin).investigate(BASE, end)
+        key, path = recovery.new_key(), tmp_path / "origin.markedcopy"
+        recovery.preserve(origin, recovery.snapshot(origin, investigation=review), path, key)
+
+    local = logon(5)
+    repo.insert_events([local])
+    service = InvestigationService(repo)
+    counts = repo.channel_counts()
+    bounds = repo.time_bounds()
+    case_id = recovery.restore(repo, recovery.verify(path, key))
+    result = service.investigate(BASE, end)
+    assert [e.event_uid for e in result.events] == [local.event_uid]
+    assert not result.findings
+    assert service.last_recorded_lock() is None
+    assert repo.channel_counts() == counts and repo.time_bounds() == bounds
+    assert repo.count_events(EventFilter(text="4625")) == 0
+    assert repo.count_events(EventFilter(case_id=case_id)) == 5
+    assert len(data_from_case(repo, case_id, False).events) == 5
+    review_records = recovery.snapshot(repo, case_id=case_id).records
+    assert len(review_records) == 5
+
+    # A fresh observation can move a matching row into local scope exactly once.
+    collected = normalize(parse_event_xml(events[1].raw_event))
+    if host == "FIXTURE-PC":
+        assert repo.insert_events([collected]) == 1
+        assert repo.insert_events([collected]) == 0
+        assert repo.count_events(EventFilter(text="4625")) == 1
+        assert repo.get_event(collected.event_uid).collected_at == collected.collected_at
+        assert recovery.snapshot(repo, case_id=case_id).records == review_records
+    else:
+        # Legacy UIDs do not encode the computer. Never promote a different PC's row.
+        with pytest.raises(sqlite3.IntegrityError, match="restored"):
+            repo.insert_events([collected])
+        monkeypatch.setattr(elevation, "_read_current", lambda days: iter([collected.raw_event]))
+        ok, message = elevation.run_elevated_collection(repo)
+        assert not ok and "restored" in message and repo.get_setting("last_admin_import")["partial"]
+        assert repo.count_events(EventFilter(text="4625")) == 0
+    assert len(recovery.snapshot(repo, case_id=case_id).records) == 5
+
+
+def test_recollection_keeps_both_acquisitions_without_overwriting_local_evidence(repo, tmp_path):
+    from contextlib import closing
+    from dataclasses import replace
+
+    event = replace(failed(1), collected_at=BASE + timedelta(minutes=5))
+    with closing(open_database(tmp_path / "source.db")) as conn:
+        source = Repository(conn)
+        source.insert_events([event])
+        original = source.create_case("Original", event_uids=[event.event_uid])
+        saved = recovery.snapshot(source, case_id=original)
+        key, path = recovery.new_key(), tmp_path / "original.markedcopy"
+        recovery.preserve(source, saved, path, key)
+    later = replace(event, collected_at=BASE + timedelta(hours=2), collector_version="later")
+    repo.insert_events([later])
+    verified = recovery.verify(path, key)
+    comparison = recovery.compare(repo, verified)
+    assert comparison.recollected == [event.event_uid]
+    assert not comparison.conflicts
+    restored = recovery.restore(repo, verified)
+    assert repo.count_events(EventFilter()) == 1
+    assert repo.get_event(event.event_uid).collected_at == later.collected_at
+    assert recovery.snapshot(repo, case_id=restored).records == saved.records
+    reported, = data_from_case(repo, restored, False).events
+    assert reported.collected_at == event.collected_at
+    assert reported.collector_version == event.collector_version
+    assert repo.get_event(event.event_uid, case_id=restored).collected_at == event.collected_at
+    repo.conn.execute("UPDATE events SET fields_json='{}'")
+    assert recovery.compare(repo, verified).conflicts == [event.event_uid]
+    with pytest.raises(recovery.RecoveryError):
+        recovery.restore(repo, verified)
+    assert repo.case_ids() == [restored]
+
+
+@pytest.mark.parametrize("restored", [False, True])
+def test_v4_migration_warns_only_about_possible_mixed_history(tmp_path, restored):
+    from contextlib import closing
+
+    from app.storage.db import MIGRATIONS, connect, migrate
+
+    with closing(connect(tmp_path / "v4.db")) as conn:
+        for sql in MIGRATIONS[:4]:
+            conn.executescript(sql)
+        conn.execute("PRAGMA user_version=4")
+        event = failed(2)
+        row = event.to_row()
+        conn.execute(f"INSERT INTO events ({','.join(row)}) VALUES ({','.join(':'+k for k in row)})", row)
+        repo = Repository(conn)
+        if restored:
+            repo.record_action("restore_copy", "completed")
+        migrate(conn)
+        migrate(conn)
+        review = InvestigationService(repo).investigate(BASE, BASE + timedelta(hours=1))
+        assert len(review.events) == 1
+        assert repo.get_event(event.event_uid).raw_event == event.raw_event
+        assert sum("older restore" in gap for gap in review.gaps) == int(restored)
+        assert not repo.legacy_restore_warning(BASE + timedelta(hours=1), BASE + timedelta(hours=2))
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
+def test_schema_five_retains_restored_acquisition_after_independent_collection(tmp_path):
+    from contextlib import closing
+    from dataclasses import replace
+
+    from app.storage.db import MIGRATIONS, connect, migrate
+
+    with closing(connect(tmp_path / "old.db")) as conn:
+        for sql in MIGRATIONS[:5]:
+            conn.executescript(sql)
+        conn.execute("PRAGMA user_version=5")
+        repo = Repository(conn)
+        event = replace(failed(1), collected_at=BASE + timedelta(minutes=2))
+        repo.insert_events([event])
+        cid = repo.create_case("Old restored case", event_uids=[event.event_uid])
+        conn.execute("UPDATE events SET restored_only=1")
+        migrate(conn)
+        migrate(conn)
+        assert repo.count_events(EventFilter()) == 0
+        repo.insert_events([replace(event, collected_at=BASE + timedelta(minutes=3))])
+        assert repo.get_event(event.event_uid, case_id=cid).collected_at == event.collected_at
+        assert repo.get_event(event.event_uid).collected_at == BASE + timedelta(minutes=3)
+        repo.delete_case(cid)
+        assert not repo.case_acquisitions(cid)
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 
 
 def test_recover_case_and_compare_in_clean_store(repo, tmp_path):
@@ -106,6 +245,29 @@ def test_signed_in_reader_deduplicates_and_bounds_frames(repo, monkeypatch):
         list(elevation._frames(iter([frame[:-1]])))
     with pytest.raises(ValueError):
         list(elevation._frames(iter([struct.pack("<I", 2**30)])))
+
+
+def test_reader_needs_consent_and_preserves_partial_import(repo, monkeypatch):
+    def denied(days):
+        raise elevation.eventlog.EventLogUnavailable(elevation.SourceState.ACCESS_DENIED, "denied", 5)
+
+    calls = []
+    raw = failed(1).raw_event.encode("utf-16le")
+
+    def reader(days):
+        calls.append(days)
+        yield struct.pack("<I", len(raw)) + raw
+        raise ValueError("Reader interrupted")
+
+    monkeypatch.setattr(elevation, "_read_current", denied)
+    monkeypatch.setattr(elevation, "_native_chunks", reader)
+    assert not elevation.run_elevated_collection(repo)[0]
+    assert not calls
+    assert elevation.run_elevated_collection(repo, allow_reader=True) == (False, "Reader interrupted")
+    receipt = repo.get_setting("last_admin_import")
+    assert len(calls) == 1 and receipt["new_signins"] == 1 and receipt["partial"]
+    elevation.run_elevated_collection(repo, allow_reader=True)
+    assert repo.get_setting("last_admin_import")["new_signins"] == 0
 
 
 def test_grouped_starts_trace_paths_and_persist_gap(repo):

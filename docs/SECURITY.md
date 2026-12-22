@@ -1,5 +1,11 @@
 # Security
 
+## Local 0.2.0 protection limits
+
+Viewing lock is an opt-in Windows 11 pilot. It covers the Qt workspace and dialogs, suppresses sensitive notification text and requires Windows verification to reopen. An unlock cannot authorize evidence removal. A changed session invalidates in-flight approvals. On a device without a usable verification method, protected actions remain unavailable. Verify Windows sign-in options before enabling this feature.
+
+The database, local receipts and preferences belong to the Windows profile. A person with file access can change or delete them. Store a verified encrypted copy separately with its key in another location. A scheduled destination can be removed or changed by anyone who controls that storage. Marked cannot recover events that Windows discarded before import. Real Windows verification, task switcher previews and cross-account behavior require independent testing before broad deployment.
+
 ## Design decisions
 
 | Concern | Handling |

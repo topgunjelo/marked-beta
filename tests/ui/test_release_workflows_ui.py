@@ -12,6 +12,47 @@ from tests.fixtures import BASE, failed, lock, logon
 from tests.ui.test_review_fixes_ui import fake_collection, window  # noqa: F401 - fixtures
 
 
+def test_recovery_preview_distinguishes_recollection_and_blocks_conflicts(qtbot, repo, tmp_path, monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from PySide6.QtWidgets import QWidget
+
+    from app.services import recovery
+    from app.ui.dialogs import recovery as dialog
+
+    owner = QWidget()
+    qtbot.addWidget(owner)
+    original = replace(failed(1), collected_at=BASE + timedelta(minutes=2))
+    repo.insert_events([original])
+    cid = repo.create_case("Original", event_uids=[original.event_uid])
+    saved = recovery.snapshot(repo, case_id=cid)
+    key, path = recovery.new_key(), tmp_path / "test.markedcopy"
+    recovery.preserve(repo, saved, path, key)
+    monkeypatch.setattr(dialog.QFileDialog, "getOpenFileName", lambda *_: (str(path), ""))
+    monkeypatch.setattr(dialog.QInputDialog, "getText", lambda *_: (key, True))
+    monkeypatch.setattr(dialog, "run_task", lambda owner, db, work, done, failed: done(work(repo, None)))
+    previews = []
+
+    def dismiss(box):
+        previews.append((box.text(), box.standardButtons(), box.detailedText()))
+        return QMessageBox.StandardButton.Cancel
+
+    monkeypatch.setattr(QMessageBox, "exec", dismiss)
+    owner.ctx = SimpleNamespace(db_path=tmp_path / "test.db")
+    repo.conn.execute("UPDATE events SET collector_version='later'")
+    dialog.verify_copy(owner)
+    message, buttons, details = previews.pop()
+    assert "different collection details" in message and original.event_uid in details
+    assert buttons & QMessageBox.StandardButton.Yes
+    repo.conn.execute("UPDATE events SET description='Changed description'")
+    dialog.verify_copy(owner)
+    message, buttons, details = previews.pop()
+    assert "Restore stopped" in message and original.event_uid in details
+    assert buttons == QMessageBox.StandardButton.Close
+    assert repo.case_ids() == [cid]
+
+
 def test_case_pages_only_linked_evidence_in_time_order(window, qtbot):
     from app.ui.components.event_table import PAGE
 
@@ -196,6 +237,42 @@ def test_wheel_scrolls_settings_without_changing_values(window, qtbot):
     s.interval.setFocus()
     qtbot.keyClick(s.interval, Qt.Key.Key_Up)
     assert window.ctx.monitor.interval_s == 61
+
+
+def test_signin_check_explains_missing_reader_then_refreshes_after_access_changes(window, qtbot, monkeypatch):
+    from app.models.source import SourceState
+    from app.services import elevation
+
+    repo = window.ctx.repo
+    window._pass_finished(CollectionResult(unavailable={"security": "denied"}, finished_at=utc_now()))
+    window.go("settings")
+    settings = window.screens["settings"]
+    prompts = []
+
+    def confirm(owner, title, message, *args):
+        prompts.append(message)
+        return QMessageBox.StandardButton.Yes
+
+    def missing_reader():
+        raise FileNotFoundError
+
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    monkeypatch.setattr(elevation, "_trusted_reader", missing_reader)
+    monkeypatch.setattr(elevation.eventlog, "probe_channel", lambda _: (SourceState.ACCESS_DENIED, "denied", None))
+    monkeypatch.setattr(elevation, "_read_current", lambda days: iter([failed(1).raw_event]))
+    settings.admin_btn.click()
+    qtbot.waitUntil(settings.admin_btn.isEnabled)
+    assert not prompts and "not included" in settings.sources_status.text()
+    assert repo.get_setting("last_admin_import") is None
+    monkeypatch.setattr(elevation.eventlog, "probe_channel", lambda _: (SourceState.AVAILABLE, "", BASE))
+    settings.admin_btn.click()
+    qtbot.waitUntil(lambda: repo.get_setting("last_admin_import") is not None and settings.admin_btn.isEnabled())
+    assert len(prompts) == 1 and "current access" in prompts[0]
+    assert settings.signins_btn.isVisible()
+    window.go("overview")
+    guide = window.screens["overview"]
+    qtbot.waitUntil(lambda: "1 new sign-in" in guide.import_note.text())
+    assert "check access" not in guide.import_note.text()
 
 
 def test_import_opens_all_saved_signins_despite_filters_and_marks_review_stale(window, qtbot):

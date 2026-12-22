@@ -11,7 +11,7 @@ import re
 import stat
 import tempfile
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
 
@@ -23,7 +23,7 @@ from app.forensics.chrome_history import case_sources
 from app.models.event import Category, Severity, sha256_text
 from app.models.source import SourceState
 from app.services.investigation import InvestigationResult
-from app.storage.repository import Repository
+from app.storage.repository import ACQUISITION_FIELDS, Repository, same_evidence
 
 SUFFIX = ".markedcopy"
 LAST_BACKUP = "recovery_last_completed"
@@ -204,6 +204,19 @@ class Snapshot:
     records: dict[str, dict]
 
 
+def _case_metadata(case):
+    return dict(title=case.title, notes=case.notes, status=case.status, summary=case.summary,
+                created=to_utc_iso(case.created_at), updated=to_utc_iso(case.updated_at),
+                start=to_utc_iso(case.investigation_start) if case.investigation_start else None,
+                end=to_utc_iso(case.investigation_end) if case.investigation_end else None,
+                sources=case.evidence_sources, gaps=case.coverage_gaps, findings=[f.to_dict() for f in case.findings])
+
+
+def _case_links(repo, case_id):
+    return {r["event_uid"]: {"added_at": r["added_at"], "note": r["note"]} for r in repo.conn.execute(
+        "SELECT event_uid, added_at, note FROM case_events WHERE case_id=?", (case_id,))}
+
+
 def snapshot(repo: Repository, *, case_id: str | None = None,
              investigation: InvestigationResult | None = None) -> Snapshot:
     """Freeze only the reviewed IDs, case metadata and evidence in one database read transaction."""
@@ -215,17 +228,14 @@ def snapshot(repo: Repository, *, case_id: str | None = None,
                 raise RecoveryError("The selected case is unavailable.")
             if case.event_count > MAX_EVENTS:
                 raise RecoveryError("Choose a smaller case to preserve.")
-            links = {r["event_uid"]: {"added_at": r["added_at"], "note": r["note"]} for r in repo.conn.execute(
-                "SELECT event_uid, added_at, note FROM case_events WHERE case_id=?", (case_id,))}
-            start, end = case.investigation_start, case.investigation_end
-            m = dict(title=case.title, notes=case.notes, status=case.status, summary=case.summary,
-                     created=to_utc_iso(case.created_at), updated=to_utc_iso(case.updated_at),
-                     sources=case.evidence_sources, gaps=case.coverage_gaps, findings=[f.to_dict() for f in case.findings])
+            links = _case_links(repo, case_id)
+            m = _case_metadata(case)
         elif investigation is not None and case_id is None:
             r = investigation
             start, end = r.start, r.end
             links = {e.event_uid: {"added_at": now, "note": ""} for e in r.events}
             m = dict(title="Activity " + to_utc_iso(start), status="open", notes="", summary="\n".join(r.summary),
+                     start=to_utc_iso(start) if start else None, end=to_utc_iso(end) if end else None,
                      created=now, updated=now, sources=case_sources(r.evidence_sources(), r.browser_visits), gaps=[*r.gaps, *r.collection_notes],
                      findings=[f.to_dict() for f in r.findings])
         else:
@@ -236,13 +246,14 @@ def snapshot(repo: Repository, *, case_id: str | None = None,
         if len(ids) > MAX_EVENTS:
             raise RecoveryError("Choose a smaller case to preserve.")
         m.update(format="Marked recovery", version=1, app_version=__version__, captured=now, case_id=case_id,
-                 start=to_utc_iso(start) if start else None, end=to_utc_iso(end) if end else None, count=len(ids))
+                 count=len(ids))
         records = {}
+        acquisitions = repo.case_acquisitions(case_id) if case_id else {}
         size = len(_line(m))
         for row in repo.conn.execute(f"SELECT {_EVENT_SQL} FROM events WHERE event_uid IN "
                                      "(SELECT value FROM json_each(?)) ORDER BY timestamp_utc, id", (_json(sorted(ids)),)):
             uid = row["event_uid"]
-            record = {"event": dict(row), "link": links.get(uid)}
+            record = {"event": {**row, **acquisitions.get(uid, {})}, "link": links.get(uid)}
             size += len(_line(record))
             if size > MAX_CLEAR:
                 raise RecoveryError("The recovery copy exceeds 64 MiB. Choose a smaller case or period.")
@@ -330,7 +341,7 @@ def verify(path: Path, key: str) -> Snapshot:
     return _decode(token, key)
 
 
-def preserve(repo: Repository, saved: Snapshot, path: Path, key: str) -> None:
+def _write_copy(saved: Snapshot, path: Path, key: str) -> None:
     _path(path, output=True)
     clear = io.BytesIO(_line(saved.manifest))
     clear.seek(0, io.SEEK_END)
@@ -358,9 +369,242 @@ def preserve(repo: Repository, saved: Snapshot, path: Path, key: str) -> None:
             os.link(temp, path)
     finally:
         temp.unlink(missing_ok=True)
+
+
+@dataclass
+class CopyHealth:
+    verified: str | None = None
+    failed: str | None = None
+    path: Path | None = None
+    changes: list[str] = field(default_factory=list)
+
+
+_CASE_FIELDS = {"title": "title", "status": "status", "notes": "case notes", "summary": "summary",
+                "sources": "sources", "gaps": "coverage gaps", "findings": "findings",
+                "start": "period start", "end": "period end"}
+
+
+def _fingerprints(metadata, links):
+    # Compare actual contents, including edits that don't update cases.updated_at.
+    result = {name: sha256_text(_json(metadata[k])) for k, name in _CASE_FIELDS.items()}
+    ordered = sorted(links.items())
+    result["linked records"] = sha256_text(_json([(uid, link["added_at"]) for uid, link in ordered]))
+    result["record notes"] = sha256_text(_json([(uid, link["note"]) for uid, link in ordered if link["note"]]))
+    return result
+
+
+def copy_health(repo: Repository, case_id: str) -> CopyHealth:
+    """Compare case edits locally. Only a separate verification checks the encrypted evidence."""
+    with repo.read_snapshot():
+        info = repo.get_setting(f"recovery_copy:{case_id}") or {}
+        health = CopyHealth(failed=info.get("failed"))
+        if not info.get("verified"):
+            return health
+        case = repo.get_case(case_id)
+        if not case:
+            raise RecoveryError("The selected case is unavailable.")
+        health.verified = info["verified"]
+        health.path = Path(info["path"])
+        links = _case_links(repo, case_id)
+        current = _fingerprints(_case_metadata(case), links)
+        health.changes = [name for name, digest in current.items() if info["fingerprints"].get(name) != digest]
+        ids = set(links)
+        for finding in case.findings:
+            ids.update(finding.event_uids)
+        available = repo.conn.execute(
+            "SELECT count(*) FROM events WHERE event_uid IN (SELECT value FROM json_each(?))",
+            (_json(list(ids)),)).fetchone()[0]
+        if available < len(ids):
+            health.changes.append(f"{len(ids) - available:,} missing locally")
+        return health
+
+
+def destination_status(path: Path) -> str:
+    """Explicit, metadata-only probe. Never trust a filename as proof of recoverability."""
+    try:
+        _path(path)
+    except FileNotFoundError as exc:
+        if exc.filename and Path(exc.filename) == path:
+            return "Copy missing from the saved folder."
+        return "Destination unavailable. Reconnect the drive or check the folder."
+    except (OSError, RecoveryError):
+        return "Destination unavailable. Check the folder and file permissions."
+    return "File found. Use Verify or restore with your saved key to check its contents."
+
+
+def record_copy_failure(repo: Repository, case_id: str | None) -> None:
+    """Keep the last good destination and fingerprints even if a retry fails."""
     with repo._write_transaction():
-        repo.set_setting(LAST_BACKUP, to_utc_iso(utc_now()))
+        if case_id and repo.conn.execute("SELECT 1 FROM cases WHERE case_id=?", (case_id,)).fetchone():
+            name = f"recovery_copy:{case_id}"
+            info = repo.get_setting(name) or {}
+            info["failed"] = to_utc_iso(utc_now())
+            repo.set_setting(name, info)
+        repo.record_action("preserve_copy", "failed")
+
+
+def preserve(repo: Repository, saved: Snapshot, path: Path, key: str) -> None:
+    case_id = saved.manifest["case_id"]
+    try:
+        _write_copy(saved, path, key)
+    except Exception:
+        record_copy_failure(repo, case_id)
+        raise
+    if case_id:
+        links = {uid: r["link"] for uid, r in saved.records.items() if r["link"] is not None}
+        fingerprints = _fingerprints(saved.manifest, links)
+    with repo._write_transaction():
+        now = to_utc_iso(utc_now())
+        if case_id and repo.conn.execute("SELECT 1 FROM cases WHERE case_id=?", (case_id,)).fetchone():
+            repo.set_setting(f"recovery_copy:{case_id}", dict(verified=now, path=str(path), fingerprints=fingerprints))
+        repo.set_setting(LAST_BACKUP, now)
         repo.record_action("preserve_copy", "verified")
+
+
+def report_receipts(repo: Repository, case_id: str) -> dict[str, tuple[str, Path]]:
+    """Use the digest recorded at export and keep the receipt outside its report folder."""
+    receipts = {}
+    for row in repo.conn.execute("SELECT report_id, folder, files_json FROM reports "
+                                 "WHERE case_id=? ORDER BY created_at DESC", (case_id,)):
+        files = json.loads(row["files_json"])
+        digest = next((f.get("sha256") for f in files if f.get("name") == "SHA256SUMS.txt"), None)
+        if digest:
+            receipts[row["report_id"]] = (digest, Path(row["folder"]))
+    return receipts
+
+
+@dataclass
+class Comparison:
+    exact: int
+    recollected: list[str]
+    conflicts: list[str]
+    missing: list[str]
+    additional: int
+    details: list[str] = field(default_factory=list)
+    note_changes: int = 0
+    missing_links: int = 0
+    case_unavailable: bool = False
+
+    def detail(self, text):
+        # Bound the native dialog even on a completely empty target profile.
+        if len(self.details) < 300:
+            self.details.append(text)
+        elif len(self.details) == 300:
+            self.details.append("Showing the first 300 details. Counts include all records.")
+
+
+def _display(value):
+    if isinstance(value, str) and len(value) > 160:
+        value = value[:160] + "…"
+    return _json(value)[:300]
+
+
+def _difference(label, old, current):
+    return f"{label} · copy {_display(old)} → here {_display(current)}"
+
+
+def _record_differences(result, uid, event, row):
+    if len(result.details) > 300:
+        return
+    result.detail(f"Different evidence · {uid} · {event['computer'][:80]}")
+    if event["raw_event"] != row["raw_event"]:
+        result.detail("Original source bytes differ (SHA-256) · "
+                      f"copy {event['raw_event_hash']} → here {sha256_text(row['raw_event'])}")
+    for key in EVENT_COLUMNS:
+        if key in (*ACQUISITION_FIELDS, "raw_event", "fields_json") or event[key] == row[key]:
+            continue
+        result.detail(_difference(key, event[key], row[key]))
+    if event["fields_json"] != row["fields_json"]:
+        before = _load(event["fields_json"])
+        try:
+            after = _load(row["fields_json"])
+            _require(isinstance(after, dict))
+        except (ValueError, TypeError, RecursionError):
+            result.detail("Local parsed fields are unreadable.")
+            return
+        if before == after:
+            result.detail("Parsed values match but their stored JSON differs.")
+        for name in sorted(before.keys() | after.keys()):
+            if len(result.details) > 300:
+                break
+            if name not in before or name not in after or before[name] != after[name]:
+                result.detail(_difference(f"Parsed field {_display(name)}", before.get(name), after.get(name)))
+
+
+def _compare_case(repo, saved, result):
+    m = saved.manifest
+    case = repo.get_case(m["case_id"])
+    if not case or to_utc_iso(case.created_at) != m["created"]:
+        result.case_unavailable = True
+        result.detail("No matching case here. Case notes and links cannot be compared.")
+        return
+    current = _case_metadata(case)
+    for key, label in _CASE_FIELDS.items():
+        if m[key] != current[key]:
+            if key == "notes":
+                result.note_changes += 1
+            if key in ("sources", "findings", "gaps"):
+                result.detail(f"{label.capitalize()} differ · copy {len(m[key])} → here {len(current[key])}")
+            else:
+                result.detail(_difference(label.capitalize(), m[key], current[key]))
+    links = _case_links(repo, case.case_id)
+    old_links = {uid for uid, record in saved.records.items() if record["link"] is not None}
+    lost = old_links - links.keys()
+    result.missing_links = len(lost)
+    for uid in sorted(lost)[:301]:
+        result.detail(f"Missing case link · {uid}")
+    for uid in old_links & links.keys():
+        old = saved.records[uid]["link"]["note"]
+        if old != links[uid]["note"]:
+            result.note_changes += 1
+            result.detail(_difference(f"Record note · {uid}", old, links[uid]["note"]))
+    cited = {uid for f in case.findings for uid in f.event_uids}
+    original = {uid for f in m["findings"] for uid in f["event_uids"]}
+    for uid in sorted(original - cited)[:301]:
+        result.detail(f"Missing finding reference · {uid}")
+    for uid in sorted((links.keys() - old_links) & saved.records.keys())[:301]:
+        result.detail(f"New case link to a supporting record · {uid}")
+    extra = (links.keys() | cited) - saved.records.keys()
+    result.additional = len(extra)
+    for uid in sorted(extra)[:301]:
+        result.detail(f"Additional case reference · {uid}")
+
+
+def compare(repo: Repository, saved: Snapshot) -> Comparison:
+    """Compare against the current store without treating a new acquisition as a content change."""
+    result = Comparison(0, [], [], [], 0)
+    m = saved.manifest
+    with repo.read_snapshot():
+        if m["case_id"]:
+            _compare_case(repo, saved, result)
+        ids = _json(list(saved.records))
+        absent = set(saved.records)
+        for row in repo.conn.execute(f"SELECT {_EVENT_SQL} FROM events WHERE event_uid IN "
+                                     "(SELECT value FROM json_each(?))", (ids,)):
+            uid = row["event_uid"]
+            absent.remove(uid)
+            event = saved.records[uid]["event"]
+            if not same_evidence(row, event):
+                result.conflicts.append(uid)
+                _record_differences(result, uid, event, row)
+            elif any(row[k] != event[k] for k in ACQUISITION_FIELDS):
+                result.recollected.append(uid)
+                fields = ", ".join(k for k in ACQUISITION_FIELDS if row[k] != event[k])
+                result.detail(f"Collection details differ · {uid} · {fields}")
+            else:
+                result.exact += 1
+        result.missing = [uid for uid in saved.records if uid in absent]
+        for uid in result.missing[:301]:
+            result.detail(f"Missing from this profile · {uid} · {saved.records[uid]['event']['computer'][:80]}")
+        if not m["case_id"] and m["start"] and m["end"]:
+            scope = (" FROM events WHERE restored_only=0 AND timestamp_utc BETWEEN ? AND ? "
+                     "AND event_uid NOT IN (SELECT value FROM json_each(?))")
+            args = (m["start"], m["end"], ids)
+            result.additional = repo.conn.execute("SELECT COUNT(*)" + scope, args).fetchone()[0]
+            if result.additional:
+                for row in repo.conn.execute("SELECT event_uid, computer" + scope + " LIMIT 301", args):
+                    result.detail(f"Additional in this period · {row[0]} · {row[1][:80]}")
+    return result
 
 
 def restore(repo: Repository, saved: Snapshot) -> str:
@@ -379,9 +623,13 @@ def restore(repo: Repository, saved: Snapshot) -> str:
             event = record["event"]
             current = conn.execute(f"SELECT {_EVENT_SQL} FROM events WHERE event_uid=?", (uid,)).fetchone()
             if current is None:
-                conn.execute(f"INSERT INTO events ({_EVENT_SQL}) VALUES ({','.join(':'+k for k in EVENT_COLUMNS)})", event)
-            elif dict(current) != event:
+                conn.execute(f"INSERT INTO events ({_EVENT_SQL}, restored_only) "
+                             f"VALUES ({','.join(':'+k for k in EVENT_COLUMNS)}, 1)", event)
+            elif not same_evidence(current, event):
                 raise RecoveryError("A local event with the same ID differs. Restore this copy in a clean profile.")
+            conn.execute("INSERT INTO case_acquisitions(case_id,event_uid,collected_at,collector_version,timestamp_local) "
+                         "VALUES (?,?,?,?,?)", (case_id, uid, event["collected_at"], event["collector_version"],
+                                                event["timestamp_local"]))
             link = record["link"]
             if link is not None:
                 conn.execute("INSERT INTO case_events (case_id,event_uid,note,added_at) VALUES (?,?,?,?)",

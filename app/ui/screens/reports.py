@@ -8,6 +8,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QFileDialog,
     QHBoxLayout,
     QHeaderView,
     QTableWidget,
@@ -17,7 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.core.timeutil import format_local, from_utc_iso
-from app.reporting.exports import verify_manifest
+from app.reporting.exports import verify_manifest, verify_receipt, write_receipt
 from app.ui.components.widgets import PageHeader, button, column_page, label, literal_auto_text, panel
 from app.ui.context import AppContext
 from app.ui.dialogs.report_dialog import ReportForm, open_folder
@@ -38,7 +39,7 @@ class ReportsScreen(QWidget):
         box, bl = panel(margins=(18, 16, 18, 16))
         bl.addWidget(label("Create a report", "section"))
         self.form = ReportForm(ctx)
-        self.form.created.connect(lambda _: self.reload())
+        self.form.created.connect(self._created)
         bl.addWidget(self.form)
         lay.addWidget(box)
 
@@ -71,6 +72,24 @@ class ReportsScreen(QWidget):
         row.addWidget(self.verify_btn)
         row.addWidget(open_btn)
         lay.addLayout(row)
+
+        lay.addWidget(label("Separate receipt", "section"))
+        lay.addWidget(label(
+            "Save the selected report’s fingerprint somewhere safe, away from the report. "
+            "The receipt contains no notes or history. Anyone with the receipt and report folder can check the files "
+            "without a local record. A match cannot restore files or prove who created them.",
+            "secondary", wrap=True))
+        receipts = QHBoxLayout()
+        self.save_receipt_btn = button("Save receipt…")
+        self.save_receipt_btn.clicked.connect(self._save_receipt)
+        self.check_receipt_btn = button("Check with receipt…")
+        self.check_receipt_btn.clicked.connect(self._check_receipt)
+        receipts.addWidget(self.save_receipt_btn)
+        receipts.addWidget(self.check_receipt_btn)
+        receipts.addStretch(1)
+        lay.addLayout(receipts)
+        self.receipt_status = label("", "secondary", wrap=True)
+        lay.addWidget(self.receipt_status)
         lay.addStretch(1)
         outer.addWidget(page)
         ctx.detail_changed.connect(lambda _s: self._apply_wording())
@@ -97,8 +116,16 @@ class ReportsScreen(QWidget):
         super().showEvent(e)
         self.reload()  # reports created from Investigate or Cases dialogs appear here too
 
+    def _created(self, output) -> None:
+        self.reload()
+        for row in range(self.table.rowCount()):
+            if self.table.item(row, 2).text() == output.report_id:
+                self.table.selectRow(row)
+                break
+
     def reload(self) -> None:
         rows = self.ctx.repo.list_reports()
+        self.save_receipt_btn.setEnabled(bool(rows))
         self.table.setRowCount(len(rows))
         mono = mono_font(9)
         for i, r in enumerate(rows):
@@ -128,6 +155,66 @@ class ReportsScreen(QWidget):
         folder = self._folder()
         if folder:
             self.verify_label.setText(open_folder(folder))
+
+    def _save_receipt(self) -> None:
+        folder = self._folder()
+        if not folder:
+            self.receipt_status.setText("Select a recent report to save its receipt.")
+            return
+        row = self.table.currentRow()
+        digest = self.table.item(row, 3).data(Qt.ItemDataRole.UserRole + 2)
+        if not digest:
+            self.receipt_status.setText("This older report has no saved fingerprint. Create a new report first.")
+            return
+        report_id = self.table.item(row, 2).text()
+        self.receipt_status.clear()
+        name, _ = QFileDialog.getSaveFileName(
+            self, "Save receipt separately", f"{report_id} receipt.txt", "Marked receipt (*.txt)",
+            options=QFileDialog.Option.DontConfirmOverwrite)
+        if not name:
+            return
+        path = Path(name)
+        try:
+            if path.resolve().is_relative_to(folder.resolve()):
+                self.receipt_status.setText("Choose a location outside the report folder.")
+                return
+            write_receipt(path, digest)
+        except FileExistsError:
+            self.receipt_status.setText("This file already exists. Choose a new name to keep both files.")
+        except (OSError, ValueError, RuntimeError):
+            self.receipt_status.setText("Could not save the receipt. Check the location and saved fingerprint.")
+        else:
+            self.receipt_status.setText(f"Receipt saved for {report_id}. Keep a trusted copy separately.")
+
+    def _check_receipt(self) -> None:
+        self.receipt_status.clear()
+        name, _ = QFileDialog.getOpenFileName(self, "Choose a trusted receipt", "", "Marked receipt (*.txt);;All files (*)")
+        if not name:
+            return
+        directory = QFileDialog.getExistingDirectory(self, "Choose the report folder containing SHA256SUMS.txt")
+        if not directory:
+            return
+        self.check_receipt_btn.setEnabled(False)
+        self.save_receipt_btn.setEnabled(False)
+        self.receipt_status.setText("Checking the report folder against the receipt…")
+
+        def finish(message):
+            self.check_receipt_btn.setEnabled(True)
+            self.save_receipt_btn.setEnabled(self.table.rowCount() > 0)
+            self.receipt_status.setText(message)
+
+        def check(_repo, _progress):
+            try:
+                bad = verify_receipt(Path(name), Path(directory))
+            except ValueError as exc:
+                return str(exc)
+            except OSError:
+                return "Could not read the receipt. Check the file and try again."
+            if bad:
+                return f"Could not verify {', '.join(bad)}. Check for a different receipt or missing or changed files."
+            return f"The listed files in {Path(directory).name} match the receipt."
+
+        run_task(self, self.ctx.db_path, check, finish, lambda _: finish("Could not check the receipt. Try again."))
 
     def _verify(self) -> None:
         folder = self._folder()

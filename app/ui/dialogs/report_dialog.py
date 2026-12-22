@@ -29,7 +29,13 @@ from app.reporting.model import ReportData
 from app.reporting.pdf_report import MAX_TIMELINE_ROWS
 from app.services.collection import CollectionService
 from app.services.investigation import InvestigationResult, InvestigationService
-from app.services.reports import ReportOutput, data_from_case, data_from_investigation, write_report
+from app.services.reports import (
+    ReportOutput,
+    data_from_case,
+    data_from_investigation,
+    report_folder_name,
+    write_report,
+)
 from app.ui.components.widgets import DateTimeBox, button, label, literal_auto_text
 from app.ui.context import AppContext
 from app.ui.screens.investigate import from_qdt, to_qdt
@@ -114,16 +120,16 @@ class ReportForm(QWidget):
         frow = QHBoxLayout()
         self.pdf = QCheckBox("PDF report")
         self.csv = QCheckBox("CSV spreadsheet" if ctx.simple else "CSV records")
-        self.json = QCheckBox("JSON (complete)")
+        self.json = QCheckBox("JSON report")
         for c in (self.pdf, self.csv, self.json):
             c.setChecked(True)
             frow.addWidget(c)
         frow.addStretch(1)
         lay.addLayout(frow)
-        self.include_computer = QCheckBox("Include this computer's name")
+        self.include_computer = QCheckBox("Include computer names in dedicated fields")
         self.include_computer.setChecked(bool(ctx.prefs.get("report_include_computer")))
         lay.addWidget(self.include_computer)
-        self.include_visits = QCheckBox("Include selected browser domains, times and source")
+        self.include_visits = QCheckBox("Include selected browser domains, times, source and origin")
         lay.addWidget(self.include_visits)
         self.include_visits.toggled.connect(self._invalidate)
 
@@ -163,9 +169,11 @@ class ReportForm(QWidget):
         self.open_btn.clicked.connect(lambda: self.last and self.status.setText(open_folder(self.last.folder)))
         self.reload_cases()
         self.include_computer.toggled.connect(self._choose_privacy)
-        for control in (self.pdf, self.csv, self.json, self.mode_case):
+        for control in (self.pdf, self.csv, self.json):
             control.toggled.connect(self._invalidate)
-        self.case_combo.currentIndexChanged.connect(self._invalidate)
+        self.mode_case.toggled.connect(self._source_changed)
+        self.case_combo.currentIndexChanged.connect(self._source_changed)
+        self._source_changed()
         self.title.textChanged.connect(self._invalidate)
         self.start.dateTimeChanged.connect(self._invalidate)
         self.end.dateTimeChanged.connect(self._invalidate)
@@ -179,6 +187,13 @@ class ReportForm(QWidget):
 
     def _choose_privacy(self) -> None:
         self._privacy_chosen = True
+        self._invalidate()
+
+    def _source_changed(self) -> None:
+        # A fresh period has no approved visits. Consent never follows a case switch.
+        self.include_visits.setChecked(False)
+        self.include_visits.setEnabled(bool(self.fixed_case or self.mode_case.isChecked()
+                                            or (self.investigation and self.investigation.browser_visits)))
         self._invalidate()
 
     def _preference_changed(self, key: str) -> None:
@@ -223,7 +238,7 @@ class ReportForm(QWidget):
         (self.mode_case if has and not self.mode_period.isChecked() else self.mode_period).setChecked(True)
         blocker.unblock()
         if self.mode_case.isChecked() and self.case_combo.currentData() != current:
-            self._invalidate()
+            self._source_changed()
 
     def _set_folder(self, folder: Path) -> None:
         if folder != self.folder:
@@ -267,9 +282,7 @@ class ReportForm(QWidget):
                 if result is None:
                     progress("Checking activity for this period…" if simple else "Collecting and analysing…")
                     result = InvestigationService(repo, rules).investigate_period(start, end, CollectionService(repo))
-                data = data_from_investigation(result, title, include)
-                if visits:
-                    data.browser_visits = [v.fields() for v in result.browser_visits]
+                data = data_from_investigation(result, title, include, include_visits=visits)
                 if investigation is not None:
                     # The open investigation retains references to its events, findings and gaps.
                     data = deepcopy(data)
@@ -294,12 +307,37 @@ class ReportForm(QWidget):
             start = format_local(data.start) if data.start else "unspecified start"
             end = format_local(data.end) if data.end else "unspecified end"
             period = f"{start} to {end}" if data.start or data.end else "No period set for this case"
-            lines = [f"Period (local time): {period}", f"Records: {len(data.events):,}",
-                     f"Computer name: {'included' if include else 'excluded'}"]
+            files = [name for box, name in ((self.pdf, "report.pdf"), (self.csv, "events.csv"),
+                                            (self.json, "report.json")) if box.isChecked()]
+            lines = [
+                f"Computer name: {'included' if include else 'excluded'} in dedicated fields only.",
+                "Browser visits: excluded." if not visits else
+                f"Selected browser visits: {len(data.browser_visits):,} (domain, time, source and origin).",
+                "Account and device names, file paths, websites and other identifiers can still appear in "
+                "Windows records and notes.",
+                f"The title is used in the folder name: {report_folder_name(data)}",
+                f"Files: {', '.join([*files, 'SHA256SUMS.txt'])}",
+                f"Period (local time): {period}", f"Records: {len(data.events):,}",
+            ]
+            if self.pdf.isChecked() or self.json.isChecked():
+                notes = "included" if data.notes.strip() else "none"
+                lines.append(f"Report title, findings and coverage included. Case notes: {notes}.")
+                if data.case_id:
+                    lines.append(f"Case ID: {data.case_id}")
+            if self.json.isChecked():
+                lines.append("JSON includes parsed event fields, which can contain command lines. Raw XML is excluded.")
+            if self.csv.isChecked():
+                lines.append("CSV contains event rows" + (" and selected visits" if data.browser_visits else "") +
+                             ". It omits the title, case notes, findings and coverage.")
+            shown = data.events if self.csv.isChecked() or self.json.isChecked() else data.events[:MAX_TIMELINE_ROWS]
+            count = sum(bool(data.event_notes.get(event.event_uid)) for event in shown)
+            lines.append(f"Event notes included: {count:,}. Records include IDs and fingerprints.")
+            if data.scope_note:
+                lines.append(data.scope_note)
+            if missing := data.missing_references():
+                lines.append(f"Missing supporting records ({len(missing):,}): " + ", ".join(missing))
             if data.browser_visits:
                 lines.extend(f"{v['timestamp_utc']}  {v['domain']}  {v['source']} ({v['origin']})" for v in data.browser_visits)
-            if not include:
-                lines.append("The computer-name fields are blank. Notes, account names and event details may still identify a device.")
             if self.pdf.isChecked() and len(data.events) > MAX_TIMELINE_ROWS:
                 lines.append(f"Records shown in the PDF: {MAX_TIMELINE_ROWS:,}")
             lines.append("Coverage gaps:")
@@ -320,6 +358,7 @@ class ReportForm(QWidget):
         folder = self.folder
         include = self.include_computer.isChecked()
         self._invalidate()
+        self.include_visits.setChecked(False)
         revision = self._revision
 
         def write(repo, progress):
@@ -348,7 +387,7 @@ class ReportForm(QWidget):
         self.last = out
         self.create_btn.setEnabled(True)
         self.open_btn.setVisible(True)
-        self.status.setText(f"Report {out.report_id} created and verified: {', '.join(p.name for p in out.files)}")
+        self.status.setText(f"Report {out.report_id} created and verified. Save a separate receipt in Reports.")
         self.created.emit(out)
 
     def _error(self, message: str) -> None:
@@ -368,11 +407,8 @@ class ReportDialog(QDialog):
         lay.setSpacing(10)
         lay.addWidget(label("Create report", "section"))
         lay.addWidget(label(
-            "Reports include a plain-language summary, how complete the picture is, what Marked noticed, the events "
-            "behind it, your notes, and what the evidence can't prove. A file list lets you compare the exported "
-            "files with the fingerprints saved alongside them." if ctx.simple else
-            "Reports include the summary, evidence coverage, findings, supporting records, your notes, "
-            "limitations and SHA-256 checksums of every file written.", "secondary", wrap=True))
+            "PDF and JSON include the report title, findings and case notes. CSV lists records. "
+            "Check the preview for identifying details before sharing.", "secondary", wrap=True))
         self.form = ReportForm(ctx, investigation, case_id, self)
         lay.addWidget(self.form)
         close = button("Close")

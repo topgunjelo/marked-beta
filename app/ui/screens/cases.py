@@ -17,9 +17,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.core.timeutil import format_local
+from app.core.timeutil import format_local, from_utc_iso, utc_now
 from app.forensics import plain_language as plain
 from app.forensics.chrome_history import split_case_sources
+from app.services import recovery
 from app.storage.repository import CaseRecord, EventFilter
 from app.ui.components.event_table import EventTable, PagedEventModel
 from app.ui.components.inspector import Inspector
@@ -34,7 +35,7 @@ from app.ui.components.widgets import (
     scroll_page,
 )
 from app.ui.context import AppContext
-from app.ui.dialogs.recovery import preserve_copy, verify_copy
+from app.ui.dialogs.recovery import preserve_copy, save_report_receipt, verify_copy
 from app.ui.tasks import run_task
 
 
@@ -45,6 +46,9 @@ class CasesScreen(QWidget):
         super().__init__(parent)
         self.ctx = ctx
         self.case: CaseRecord | None = None
+        self._health_revision = 0
+        self._copy_info = None
+        self._copy_path = None
         lay = QVBoxLayout(self)
         lay.setContentsMargins(28, 24, 28, 20)
         lay.setSpacing(14)
@@ -78,6 +82,7 @@ class CasesScreen(QWidget):
         self._save_timer = QTimer(self, singleShot=True, interval=600)
         self._save_timer.timeout.connect(self._save_text)
         ctx.cases_changed.connect(self.reload)
+        ctx.data_changed.connect(self._copy_updated)
         ctx.open_case.connect(self.select_case)
         ctx.theme.changed.connect(self.model.set_tokens)
         ctx.detail_changed.connect(self._detail_changed)
@@ -159,6 +164,11 @@ class CasesScreen(QWidget):
         ll = QVBoxLayout(left)
         ll.setContentsMargins(0, 0, 8, 0)
         ll.setSpacing(8)
+        self.copy_status = label("", "secondary", wrap=True, selectable=True)
+        ll.addWidget(self.copy_status)
+        self.check_copy = button("Check destination", compact=True)
+        self.check_copy.clicked.connect(self._check_destination)
+        ll.addWidget(self.check_copy)
         self.notes_heading = label("", "subsection")
         ll.addWidget(self.notes_heading)
         self.notes = QPlainTextEdit()
@@ -169,6 +179,9 @@ class CasesScreen(QWidget):
         ll.addWidget(self.notes)
         self.saved = label("", "tertiary")
         ll.addWidget(self.saved)
+        receipt = button("Save report receipt…", compact=True)
+        receipt.clicked.connect(self._receipt)
+        ll.addWidget(receipt)
         ll.addWidget(divider())
         self.summary_heading = label("", "subsection", wrap=True)
         ll.addWidget(self.summary_heading)
@@ -304,11 +317,74 @@ class CasesScreen(QWidget):
         if not self.case:
             return
         case_id = self.case.case_id
+        self.inspector.case_id = case_id
         self.model.notes = self.ctx.repo.case_event_notes(case_id, nonempty_only=True)
         self.model.refresh(EventFilter(case_id=case_id))
         self._evidence_counts = (self.model.total, max(0, self.case.event_count - self.model.total))
         self._evidence_title()
         self.inspector.show_event(None)
+        self._refresh_copy()
+
+    def _copy_updated(self):
+        # Routine collections emit data_changed too. Avoid rescanning unchanged case links.
+        if self.case and self.ctx.repo.get_setting(f"recovery_copy:{self.case.case_id}") != self._copy_info:
+            self._refresh_copy()
+
+    def _refresh_copy(self):
+        cid = self.case.case_id
+        self._health_revision += 1
+        revision = self._health_revision
+        self._copy_info = self.ctx.repo.get_setting(f"recovery_copy:{cid}")
+        self._copy_path = None
+        self.check_copy.hide()
+        self.check_copy.setEnabled(True)
+        if not self._copy_info:
+            self.copy_status.setText("No verified copy recorded for this case.")
+            return
+        self.copy_status.setText("Checking saved case details…")
+
+        def current():
+            return self.case and self.case.case_id == cid and revision == self._health_revision
+
+        def done(health):
+            if not current():
+                return
+            lines = []
+            if health.failed:
+                lines.append(f"Last copy attempt failed {format_local(from_utc_iso(health.failed))}.")
+            if health.verified:
+                lines.append(f"Last verified copy · {format_local(from_utc_iso(health.verified))}")
+                lines.append("Changed since then: " + ", ".join(health.changes) if health.changes
+                             else "Case details, links and notes unchanged.")
+                lines.append("Destination not checked.")
+                self._copy_path = health.path
+                self.check_copy.show()
+            else:
+                lines.append("No verified copy recorded for this case.")
+            self.copy_status.setText("\n".join(lines))
+
+        def failed(_):
+            if current():
+                self.copy_status.setText("Could not check the saved case details.")
+
+        run_task(self, self.ctx.db_path, lambda repo, _: recovery.copy_health(repo, cid), done, failed)
+
+    def _check_destination(self):
+        path = self._copy_path
+        if not self.case or not path:
+            return
+        revision = self._health_revision
+        self.check_copy.setEnabled(False)
+
+        def finish(message):
+            if self.case and revision == self._health_revision:
+                self.check_copy.setEnabled(True)
+                summary = self.copy_status.text().rsplit("\n", 1)[0]
+                self.copy_status.setText(f"{summary}\nChecked {format_local(utc_now())} · {message}")
+                QMessageBox.information(self, "Recovery destination", literal_auto_text(f"{message}\n\n{path}"))
+
+        run_task(self, self.ctx.db_path, lambda _repo, _: recovery.destination_status(path),
+                 finish, lambda _: finish("Could not check the destination."))
 
     def _save_text(self) -> None:
         if self.case is None:
@@ -319,6 +395,7 @@ class CasesScreen(QWidget):
             self.ctx.repo.update_case(self.case.case_id, title=title, notes=notes)
             self.case.title, self.case.notes = title, notes
             self.saved.setText("Saved")
+            self._refresh_copy()
             for i in range(self.list.count()):
                 item = self.list.item(i)
                 if item.data(Qt.ItemDataRole.UserRole) != self.case.case_id:
@@ -351,6 +428,8 @@ class CasesScreen(QWidget):
     def _delete(self) -> None:
         if not self.case:
             return
+        self._save_text()
+        versions = self.ctx.repo.case_versions()
         case_id = self.case.case_id
         answer = QMessageBox.question(
             self, "Delete case",
@@ -360,21 +439,25 @@ class CasesScreen(QWidget):
         )
         if answer == QMessageBox.StandardButton.Yes and self.ctx.approve(
                 self, "delete_case", f"Delete saved case {case_id} and its notes?"):
-            self._save_text()
             # the delete ends with a disk scrub that may wait on other connections: keep it off the UI thread
-            run_task(self, self.ctx.db_path, lambda repo, _p: repo.delete_case(case_id),
+            run_task(self, self.ctx.db_path, lambda repo, _p: repo.delete_cases([case_id], expected=versions),
                      lambda _r: self.ctx.cases_changed.emit(),
                      lambda m: self.ctx.status_message.emit(f"The case could not be deleted: {m}"))
 
     def _remove_selected(self) -> None:
         if not self.case:
             return
+        self._save_text()
         case_id = self.case.case_id
+        version = self.ctx.repo.case_versions().get(case_id)
         selected = self.table.selected_events()
         if not selected or not self.ctx.approve(
                 self, "remove_evidence", f"Remove {len(selected)} evidence links from case {case_id}?"):
             return
         with self.ctx.repo._write_transaction():
+            if version is None or self.ctx.repo.case_versions().get(case_id) != version:
+                self.ctx.status_message.emit("This case changed. Review the selection again.")
+                return
             for e in selected:
                 self.ctx.repo.remove_case_event(case_id, e.event_uid)
         self.reload()
@@ -404,6 +487,10 @@ class CasesScreen(QWidget):
     def _resume_view(self) -> None:
         if self.case:
             self.ctx.restore_case_view.emit(self.case.case_id)
+
+    def _receipt(self):
+        if self.case:
+            save_report_receipt(self, self.case.case_id)
 
     def _report(self) -> None:
         if not self.case:

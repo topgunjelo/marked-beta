@@ -255,7 +255,7 @@ def test_every_investigation_sentence_is_rewritten(repo):
     for c in result.coverage:
         if c.note:
             assert_plain(plain.plain_note(c.note, c.state.value), c.note)
-    assert "Marked can't see sign-in attempts on this PC yet. You can allow this in Settings." in \
+    assert "Saved Windows activity is included. Marked can't check for new entries right now. See Settings for access details." in \
         [plain.plain_text(g) for g in result.gaps]
 
 

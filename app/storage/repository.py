@@ -20,6 +20,14 @@ from app.storage.search import index_present
 
 log = logging.getLogger(__name__)
 
+ACQUISITION_FIELDS = ("collected_at", "collector_version", "timestamp_local")
+
+
+def same_evidence(stored: sqlite3.Row, incoming: dict) -> bool:
+    """Only acquisition metadata may differ. Compare raw bytes and parsed values as well as hashes."""
+    return all(stored[k] == v for k, v in incoming.items() if k not in ACQUISITION_FIELDS)
+
+
 LIST_COLUMNS = (
     "event_uid, source, channel, provider, event_id, record_id, computer, timestamp_utc, timestamp_local, "
     "category, severity, account, process_id, process_name, description, background, fields_json, "
@@ -44,10 +52,23 @@ class EventFilter:
     account: str | None = None
     process_name: str | None = None
     case_id: str | None = None
+    computer: str | None = None
+    device_id: str | None = None
+    local_only: bool = False
 
     def where(self) -> tuple[str, list]:
         clauses: list[str] = []
         params: list = []
+        # A report or saved case names the evidence it needs explicitly.
+        # Unscoped queries describe activity collected on this installation.
+        if self.local_only or (self.case_id is None and self.uids is None):
+            clauses.append("restored_only = 0")
+        if self.computer is not None:
+            clauses.append("computer = ? COLLATE NOCASE")
+            params.append(self.computer)
+        if self.device_id is not None:
+            clauses.append("json_extract(fields_json, '$.DeviceInstanceId') = ? COLLATE NOCASE")
+            params.append(self.device_id)
         if self.start:
             clauses.append("timestamp_utc >= ?")
             params.append(to_utc_iso(self.start))
@@ -159,6 +180,10 @@ _OBSERVATION_NOT_IN_CASE = (
 )
 
 
+class EvidenceConflict(sqlite3.IntegrityError):
+    """An incoming observation cannot safely be identified with a restored row."""
+
+
 class Repository:
     def __init__(self, conn: sqlite3.Connection):
         self.conn = conn
@@ -198,6 +223,8 @@ class Repository:
         self.conn.execute("BEGIN")
         try:
             inserted = self.conn.executemany(sql, rows).rowcount
+            if inserted < len(rows):
+                inserted += self._confirm_local_observations(rows)
             for event in clears:
                 target = event.fields.get("Channel", "Security" if event.event_id == 1102 else "unspecified")
                 source = "security" if event.event_id == 1102 else "system"
@@ -208,6 +235,26 @@ class Repository:
             self.conn.execute("ROLLBACK")
             raise
         return inserted
+
+    def _confirm_local_observations(self, rows: list[dict]) -> int:
+        """Keep original acquisition data when this installation independently sees the same evidence."""
+        if not self.conn.execute("SELECT 1 FROM events WHERE restored_only=1 LIMIT 1").fetchone():
+            return 0
+        incoming = {row["event_uid"]: row for row in rows}
+        confirmed = []
+        for stored in self.conn.execute(
+            "SELECT * FROM events WHERE restored_only=1 AND event_uid IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(incoming)),),
+        ):
+            uid = stored["event_uid"]
+            if not same_evidence(stored, incoming[uid]):
+                raise EvidenceConflict("A local event shares an ID with different restored evidence. "
+                                       "Marked skipped this batch. Keep the original backup and review "
+                                       "the restored case in a separate profile.")
+            confirmed.append(incoming[uid])
+        return self.conn.executemany(
+            "UPDATE events SET restored_only=0, collected_at=:collected_at, collector_version=:collector_version, "
+            "timestamp_local=:timestamp_local WHERE event_uid=:event_uid", confirmed).rowcount
 
     def query_events(self, flt: EventFilter, limit: int = 200, offset: int = 0, newest_first: bool = True,
                      after: tuple[str, int] | None = None) -> list[sqlite3.Row]:
@@ -222,7 +269,14 @@ class Repository:
             where += (" AND " if where else " WHERE ") + f"(timestamp_utc, id) {'<' if newest_first else '>'} (?, ?)"
             params = [*params, after[0], after[1]]
             offset = 0
-        sql = f"SELECT {LIST_COLUMNS} FROM events{where} ORDER BY timestamp_utc {order}, id {order} LIMIT ? OFFSET ?"
+        sort = f"ORDER BY timestamp_utc {order}, id {order}"
+        if flt.case_id and 0 < limit <= 1000:
+            # Sort only the narrow keys. A large case may have tens of thousands of
+            # linked rows with long parsed fields. Fetch those fields only for this page.
+            sql = (f"SELECT {LIST_COLUMNS} FROM events WHERE id IN "
+                   f"(SELECT id FROM events{where} {sort} LIMIT ? OFFSET ?) {sort}")
+        else:
+            sql = f"SELECT {LIST_COLUMNS} FROM events{where} {sort} LIMIT ? OFFSET ?"
         return self.conn.execute(sql, [*params, limit, offset]).fetchall()
 
     @contextmanager
@@ -265,8 +319,15 @@ class Repository:
             rows.reverse()
         return [Event.from_row(r) for r in rows]
 
-    def get_event(self, uid: str) -> Event | None:
+    def case_acquisitions(self, case_id: str, uid: str | None = None) -> dict[str, dict]:
+        sql = "SELECT * FROM case_acquisitions WHERE case_id=?"
+        rows = self.conn.execute(sql + " AND event_uid=?", (case_id, uid)) if uid else self.conn.execute(sql, (case_id,))
+        return {row["event_uid"]: {k: row[k] for k in ACQUISITION_FIELDS} for row in rows}
+
+    def get_event(self, uid: str, *, case_id: str | None = None) -> Event | None:
         row = self.conn.execute("SELECT * FROM events WHERE event_uid = ?", (uid,)).fetchone()
+        if row and case_id:
+            return Event.from_row({**row, **self.case_acquisitions(case_id, uid).get(uid, {})})
         return Event.from_row(row) if row else None
 
     def is_bookmarked(self, uid: str) -> bool:
@@ -282,10 +343,12 @@ class Repository:
         return {r[0]: r[1] for r in rows}
 
     def channel_counts(self) -> dict[str, int]:
-        return {r[0]: r[1] for r in self.conn.execute("SELECT channel, COUNT(*) FROM events GROUP BY channel")}
+        return {r[0]: r[1] for r in self.conn.execute(
+            "SELECT channel, COUNT(*) FROM events WHERE restored_only=0 GROUP BY channel")}
 
     def time_bounds(self) -> tuple[datetime | None, datetime | None]:
-        row = self.conn.execute("SELECT MIN(timestamp_utc), MAX(timestamp_utc) FROM events").fetchone()
+        row = self.conn.execute(
+            "SELECT MIN(timestamp_utc), MAX(timestamp_utc) FROM events WHERE restored_only=0").fetchone()
         return (from_utc_iso(row[0]) if row[0] else None, from_utc_iso(row[1]) if row[1] else None)
 
     def purge_events_before(self, cutoff: datetime) -> int:
@@ -334,10 +397,13 @@ class Repository:
         return self.conn.execute(f"SELECT COUNT(*) FROM events WHERE {where} AND bookmarked=0 AND timestamp_utc<?",
                                  (to_utc_iso(cutoff),)).fetchone()[0]
 
-    def delete_all_events(self, max_id: int | None = None, approved_at: datetime | None = None) -> int:
+    def delete_all_events(self, max_id: int | None = None, approved_at: datetime | None = None,
+                          *, protected: dict[str, str] | None = None) -> int:
         """Delete collected history, including when marked was running. Case evidence and the running
         periods that overlap saved cases are kept so cases stay complete."""
         with self._write_transaction():
+            if protected is not None and self.case_versions() != protected:
+                raise ValueError("Case protection changed. Review the history deletion again.")
             cur = self.conn.execute("DELETE FROM events WHERE id <= ? AND event_uid NOT IN (SELECT event_uid FROM case_events)",
                                     (self.max_event_id() if max_id is None else max_id,))
             until = to_utc_iso(approved_at or utc_now())
@@ -432,6 +498,12 @@ class Repository:
     def observations(self, start: datetime, end: datetime, limit: int = 121) -> list[sqlite3.Row]:
         return self.conn.execute("SELECT * FROM source_observations WHERE end_utc>=? AND start_utc<=? "
                                  "ORDER BY start_utc,id LIMIT ?", (to_utc_iso(start), to_utc_iso(end), limit)).fetchall()
+
+    def legacy_restore_warning(self, start: datetime, end: datetime) -> str:
+        row = self.conn.execute(
+            "SELECT detail FROM source_observations WHERE kind='legacy_restore' AND end_utc>=? AND start_utc<=? LIMIT 1",
+            (to_utc_iso(start), to_utc_iso(end))).fetchone()
+        return row[0] if row else ""
 
     def span_details(self, start: datetime, end: datetime) -> list[sqlite3.Row]:
         return self.conn.execute("SELECT * FROM observer_spans WHERE end_utc>=? AND start_utc<=? ORDER BY start_utc",
@@ -568,16 +640,29 @@ class Repository:
         if {"title", "notes", "summary", "coverage_gaps"} & changes.keys():
             self.mark_scrub_pending()
 
-    def delete_cases(self, case_ids: Sequence[str]) -> int:
+    def case_versions(self) -> dict[str, str]:
+        return dict(self.conn.execute("SELECT case_id,updated_at FROM cases"))
+
+    def delete_cases(self, case_ids: Sequence[str], *, expected: dict[str, str] | None = None) -> int:
         """Remove exactly the confirmed cases and their links as one operation."""
         with self._write_transaction():
+            if expected is not None:
+                current = self.case_versions()
+                if any(cid not in expected or current.get(cid) != expected[cid] for cid in case_ids):
+                    raise ValueError("A selected case changed. Review the updated case before deleting it.")
             removed = self.conn.executemany(
                 "DELETE FROM cases WHERE case_id = ?", ((case_id,) for case_id in case_ids)
             ).rowcount
             if removed:
                 self.record_action("delete_cases", "completed")
+                queries = self.get_setting("timeline_queries", {})
+                deleted = set(case_ids)
+                if queries:
+                    self.set_setting("timeline_queries", {k: v for k, v in queries.items()
+                                                          if v["scope"].get("case_id") not in deleted})
                 self.conn.executemany("DELETE FROM settings WHERE key = ?",
-                                      ((f"timeline_view:{case_id}",) for case_id in case_ids))
+                                      ((f"{prefix}:{case_id}",) for case_id in case_ids
+                                       for prefix in ("timeline_view", "recovery_copy")))
                 self.mark_scrub_pending()
         if removed:
             self.scrub()
@@ -642,6 +727,8 @@ class Repository:
 
     def remove_case_event(self, case_id: str, uid: str) -> None:
         self.conn.execute("DELETE FROM case_events WHERE case_id = ? AND event_uid = ?", (case_id, uid))
+        self.conn.execute("DELETE FROM case_acquisitions WHERE case_id=? AND event_uid=?", (case_id, uid))
+        self.update_case(case_id)
         self.mark_scrub_pending()
 
     def case_event_uids(self, case_id: str) -> list[str]:
@@ -657,6 +744,7 @@ class Repository:
 
     def set_case_event_note(self, case_id: str, uid: str, note: str) -> None:
         self.conn.execute("UPDATE case_events SET note = ? WHERE case_id = ? AND event_uid = ?", (note, case_id, uid))
+        self.update_case(case_id)
         self.mark_scrub_pending()
 
     # --- reports --------------------------------------------------------------------------------

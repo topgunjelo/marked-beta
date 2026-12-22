@@ -25,7 +25,7 @@ from app.forensics.rules.engine import RULES
 from app.forensics.sources import EVIDENCE_SOURCES, OBSERVER
 from app.models.source import SourceState
 from app.services.collection import CollectionService
-from app.services.elevation import run_elevated_collection
+from app.services.elevation import check_import_access, run_elevated_collection
 from app.storage.repository import EventFilter
 from app.ui.components.widgets import (
     FlowLayout,
@@ -177,8 +177,8 @@ class SettingsScreen(QWidget):
         row = QHBoxLayout()
         self.check_btn = button("Check sources again")
         self.check_btn.clicked.connect(self._check_sources)
-        self.admin_btn = button("Collect once with administrator rights…")
-        self.admin_btn.setToolTip("Opens the Windows permission prompt. Marked collects once with those rights and returns to normal.")
+        self.admin_btn = button("Check sign-in history…")
+        self.admin_btn.setToolTip("Check current access before a one-time import. Background permissions stay the same.")
         self.admin_btn.clicked.connect(self._admin_collect)
         row.addWidget(self.check_btn)
         row.addWidget(self.admin_btn)
@@ -199,6 +199,9 @@ class SettingsScreen(QWidget):
         lay.addWidget(self.rules_box)
 
         # privacy and data
+        from app.ui.view_lock import settings_panel
+        self.view_lock_panel = settings_panel(ctx)
+        lay.addWidget(self.view_lock_panel)
         box, bl = section("Privacy and data", "Everything Marked collects stays in a database on this computer. "
                                               "Marked has no account, sends no telemetry and makes no network requests. "
                                               "It does not record keystrokes, screens, audio or video.")
@@ -225,6 +228,9 @@ class SettingsScreen(QWidget):
         self.backup_status = label(backup_status(self.ctx.repo), "secondary", wrap=True)
         self.ctx.data_changed.connect(lambda: self.backup_status.setText(backup_status(self.ctx.repo)))
         bl.addWidget(self.backup_status)
+        from app.ui.components.copy_schedule import CopySchedule
+        self.copy_schedule = CopySchedule(ctx)
+        bl.addWidget(self.copy_schedule)
         bl.addWidget(label("The database is not encrypted by Marked. It is protected by your Windows account's folder "
                            "permissions; use BitLocker or Device Encryption to protect it at rest.", "secondary", wrap=True))
         rrow = QHBoxLayout()
@@ -341,7 +347,7 @@ class SettingsScreen(QWidget):
             "Check which activity records are available on this PC." if simple else
             "Source availability, retained history and access requirements.")
         self.check_btn.setText("Check again" if simple else "Check sources again")
-        self.admin_btn.setText("Check once with administrator rights…" if simple else "Collect once with administrator rights…")
+        self.admin_btn.setText("Check sign-in history…" if simple else "Import Security log once…")
         set_section_text(
             self.rules_box, "Rules",
             "These rules decide what Marked points out to you. Turning one off only hides what it would point out; "
@@ -505,38 +511,51 @@ class SettingsScreen(QWidget):
 
     def _check_sources(self) -> None:
         self.check_btn.setEnabled(False)
+        self.admin_btn.setEnabled(False)
         run_task(self, self.ctx.db_path, lambda repo, _p: CollectionService(repo).probe_sources(),
-                 lambda _r: (self.check_btn.setEnabled(True), self.render_sources(),
+                 lambda _r: (self.check_btn.setEnabled(True), self.admin_btn.setEnabled(True), self.render_sources(),
                              self.sources_status.setText("Checked." if self.ctx.simple else "Sources checked.")),
-                 lambda m: (self.check_btn.setEnabled(True), self.sources_status.setText(m)))
+                 lambda m: (self.check_btn.setEnabled(True), self.admin_btn.setEnabled(True), self.sources_status.setText(m)))
 
     def _admin_collect(self) -> None:
-        answer = QMessageBox.question(
-            self, "Check with administrator rights" if self.ctx.simple else "Collect with administrator rights",
-            "Marked will check sign-in records with your current access first. Windows may ask for permission. Monitoring keeps "
-            "its usual permissions. Continue?" if self.ctx.simple else
-            "Marked checks the Security log using your current permissions. If access is denied, the optional administrator-installed reader requests permission "
-            "to read selected Security events once. Your regular account saves the records. Monitoring itself stays unelevated and no settings are changed.\n\n"
-            "Continue?",
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
         self.admin_btn.setEnabled(False)
-        self.sources_status.setText("Waiting for the one-time check…" if self.ctx.simple else "Waiting for the administrator collection…")
+        self.check_btn.setEnabled(False)
+        self.sources_status.setText("Checking access to Windows sign-in history…")
         db = self.ctx.db_path
 
-        def done(result):
-            _ok, message = result
+        def finish(message):
             self.admin_btn.setEnabled(True)
+            self.check_btn.setEnabled(True)
             self.sources_status.setText(message)
-            self.sync_import()
             self.render_sources()
-            # Check regular access in this process. Never replace an import receipt with probe results.
-            run_task(self, db, lambda repo, _p: CollectionService(repo).probe_sources(),
-                     lambda _: self.render_sources(), lambda m: self.sources_status.setText(f"Access check failed: {m}"))
 
-        run_task(self, db, lambda repo, _p: run_elevated_collection(repo), done,
-                 lambda m: (self.admin_btn.setEnabled(True), self.sources_status.setText(m)))
+        def done(result):
+            _, message = result
+            self.sync_import()
+            receipt = self.ctx.repo.get_setting("last_admin_import")
+            finish(self._import_summary(receipt) if receipt else message)
+
+        def ready(access):
+            reader, error = access
+            if error:
+                finish(error)
+                return
+            prompt = ("Windows denied regular access. Allow the installed Marked Security Reader to request "
+                      "administrator permission for a one-time import?" if reader else
+                      "Use your current access for a one-time import?")
+            days = max(1, min(365, int(self.ctx.prefs.get("lookback_days"))))
+            prompt += (f" Marked will check the past {days} {'day' if days == 1 else 'days'} for sign-ins, "
+                       "locks, program starts, clock changes and cleared logs. Background access stays the same.")
+            answer = QMessageBox.question(self, "Check sign-in history", prompt,
+                                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                                          QMessageBox.StandardButton.Cancel)
+            if answer != QMessageBox.StandardButton.Yes:
+                finish("One-time import cancelled.")
+                return
+            self.sources_status.setText("Checking Windows activity…")
+            run_task(self, db, lambda repo, _p: run_elevated_collection(repo, allow_reader=reader), done, finish)
+
+        run_task(self, db, lambda repo, _p: check_import_access(repo), ready, finish)
 
     # --- preferences ----------------------------------------------------------------------------
 
@@ -561,10 +580,11 @@ class SettingsScreen(QWidget):
                 "Bookmarks and events saved to cases are kept. Apply this cleanup schedule?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel,
             )
-            if answer != QMessageBox.StandardButton.Yes or not self.ctx.approve(
-                    self, "shorten_retention", f"Allow Marked to keep unprotected history for {days} days?"):
+            if (answer != QMessageBox.StandardButton.Yes or not self.ctx.approve(
+                    self, "shorten_retention", f"Allow Marked to keep unprotected history for {days} days?")
+                    or previous != int(self.ctx.prefs.get("retention_days"))):
                 with QSignalBlocker(self.retention):
-                    self.retention.setCurrentIndex(self.retention.findData(previous))
+                    self.retention.setCurrentIndex(self.retention.findData(int(self.ctx.prefs.get("retention_days"))))
                 return
         self.ctx.prefs.set("retention_days", days)
 
@@ -576,10 +596,12 @@ class SettingsScreen(QWidget):
         box.setWindowTitle("Delete collected history")
         box.setText("Delete collected history outside saved cases?")
         approved_at = utc_now()
+        protected = self.ctx.repo.case_versions()
         snapshot = self.ctx.repo.max_event_id()
         count = self.ctx.repo.cleanup_count()
         box.setInformativeText(f"About {count:,} events are outside cases. This also removes bookmarked events outside cases. Events saved to cases are kept. "
-                               "A later collection can recover events still available from Windows within your import period.")
+                               "Windows logs, exported reports and separate recovery copies remain. "
+                               "Later checks may import activity that Windows still retains.")
         box.setStandardButtons(QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Yes)
         box.setDefaultButton(QMessageBox.StandardButton.Cancel)
         box.button(QMessageBox.StandardButton.Yes).setText("Delete history")
@@ -593,10 +615,11 @@ class SettingsScreen(QWidget):
                                          f"The next collection checks readable Windows logs for the last {lookback} days.")
                 self.ctx.data_changed.emit()
 
-            self._run_delete(lambda repo, _p: repo.delete_all_events(snapshot, approved_at), done)
+            self._run_delete(lambda repo, _p: repo.delete_all_events(snapshot, approved_at, protected=protected), done)
 
     def _delete_cases(self) -> None:
-        ids = self.ctx.repo.case_ids()
+        versions = self.ctx.repo.case_versions()
+        ids = list(versions)
         if not ids:
             self.data_status.setText("There are no cases.")
             return
@@ -613,7 +636,7 @@ class SettingsScreen(QWidget):
                 self.ctx.cases_changed.emit()
 
             self.data_status.setText("Deleting cases…")
-            self._run_delete(lambda repo, _p: repo.delete_cases(ids), done)
+            self._run_delete(lambda repo, _p: repo.delete_cases(ids, expected=versions), done)
 
     def _run_delete(self, work, on_done) -> None:
         """Deletions finish with a disk scrub that can wait on other connections, so never on the UI thread."""

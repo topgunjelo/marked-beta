@@ -9,7 +9,8 @@ Builds in a short folder because deep paths can break native modules and the ins
 #>
 param(
     [string]$Out = "$env:TEMP\marked-release",
-    [string]$Python
+    [string]$Python,
+    [switch]$IncludeSecurityReader
 )
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
@@ -59,10 +60,12 @@ Get-ChildItem -LiteralPath $Dist -File -Recurse | Where-Object { $_.Extension -i
     Export-Csv -LiteralPath (Join-Path $Out 'native-components.csv') -NoTypeInformation
 & $Py -I -m pip freeze --exclude-editable | Set-Content -LiteralPath (Join-Path $Out 'dependencies.txt') -Encoding ascii
 if ($LASTEXITCODE) { throw 'Dependency inventory failed' }
-$ReaderWork = Join-Path $Work 'reader'
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'scripts\build_reader.ps1') -Out $ReaderWork
-if ($LASTEXITCODE) { throw 'Optional native reader build failed' }
-Copy-Item -LiteralPath (Join-Path $ReaderWork 'marked-security-reader-setup.exe') -Destination $Out
+if ($IncludeSecurityReader) {
+    $ReaderWork = Join-Path $Work 'reader'
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'scripts\build_reader.ps1') -Out $ReaderWork
+    if ($LASTEXITCODE) { throw 'Optional native reader build failed' }
+    Copy-Item -LiteralPath (Join-Path $ReaderWork 'marked-security-reader-setup.exe') -Destination $Out
+}
 $Zip = Join-Path $Out "marked-$Version-portable-win64.zip"
 Compress-Archive -Path $Dist -DestinationPath $Zip -CompressionLevel Optimal
 

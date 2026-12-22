@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from app.forensics.chrome_history import CASE_KEY
 from app.models.event import Event
 from app.models.finding import Finding
 
@@ -36,3 +37,18 @@ class ReportData:
     event_notes: dict[str, str] = field(default_factory=dict)
     app_version: str = ""
     plain_summary: list[str] = field(default_factory=list)  # Simple mode only; printed at the top of the PDF
+    scope_note: str = ""
+    include_event_computers: bool = True  # Keep the preview choice even for direct CSV/JSON writers.
+
+    def __post_init__(self) -> None:
+        # Case sources share storage with selected visits. Only the coverage
+        # columns belong here. Visit details have their own opt-in field.
+        columns = ("key", "name", "state", "note", "events")
+        self.coverage = [
+            {key: row[key] for key in columns if key in row}
+            for row in self.coverage if row.get("key") != CASE_KEY
+        ]
+
+    def missing_references(self) -> list[str]:
+        cited = {uid for finding in self.findings for uid in finding.event_uids}
+        return sorted(cited.difference(event.event_uid for event in self.events))

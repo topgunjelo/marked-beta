@@ -6,9 +6,17 @@ Say you locked your laptop and stepped away. When you get back, open Marked and 
 
 Marked turns those records into a short explanation you can check. **“Six failed sign-ins”** takes you straight to the six records behind it. If Marked couldn’t read sign-in history for that period, it shows the gap. That helps you tell the difference between an empty timeline and a missing source.
 
+## What's new in 0.2.0
+
+**While I was away** finds the most recent matching lock and unlock. Replay saved events and check what Windows couldn't show. Advanced users can save searches, compare periods and follow related accounts, programs or devices.
+
+You can also enable a Windows viewing lock, check a report with a separate receipt and schedule encrypted copies of one saved case while Marked runs.
+
+**Upgrading from 0.1.6?** Quit Marked from the tray first. Back up the entire closed data folder at %LOCALAPPDATA%\marked before opening the new version. The older beta can't reopen a migrated database. The portable ZIP uses the same profile by default.
+
 ## Try it in a few minutes
 
-1. [Download the Windows 11 x64 beta](https://github.com/topgunjelo/marked-beta/releases/tag/v0.1.6-beta) and run `marked-0.1.6-setup.exe`. The beta installer is unsigned.
+1. [Download the Windows 11 x64 beta](https://github.com/topgunjelo/marked-beta/releases/tag/v0.2.0-beta) and run `marked-0.2.0-setup.exe`. The beta installer is unsigned.
 2. Open **Overview → Check for new activity**. Leave **Start monitoring** on if you want Marked to keep checking while it runs.
 3. Go to **Investigate**. Pick **Last lock to unlock** if a recorded pair is available, or set the times yourself. Then click **Investigate**.
 4. Open the supporting events under a finding and check the coverage notes. Choose **Save as case** to keep the review and add your own notes, or **Create report** to share a copy.
@@ -55,7 +63,7 @@ about a real machine (`scripts/screenshots.py --demo --narrow`).
 
 ## Install
 
-Download version 0.1.6 from the [Windows beta release](https://github.com/topgunjelo/marked-beta/releases/tag/v0.1.6-beta). Quit any running copy from its tray menu, run `marked-0.1.6-setup.exe`, then open **Marked** from Start. Check the version under **Settings > About**. It installs
+Download version 0.2.0 from the [Windows beta release](https://github.com/topgunjelo/marked-beta/releases/tag/v0.2.0-beta). Quit any running copy from its tray menu, run `marked-0.2.0-setup.exe`, then open **Marked** from Start. Check the version under **Settings > About**. It installs
 for your Windows account only, so no administrator rights are needed. The build is not code-signed
 yet. Windows may show a SmartScreen warning. Verify the installer against the checksum supplied by your trusted distributor. For portable use, extract the entire ZIP and open `marked.exe` inside it.
 

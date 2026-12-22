@@ -49,7 +49,8 @@ EVIDENCE_SOURCES: tuple[EvidenceSource, ...] = (
         requirement="Administrator rights or membership of the local 'Event Log Readers' group. "
         "Lock/unlock needs the 'Audit Other Logon/Logoff Events' policy; process creation needs "
         "'Audit Process Creation'.",
-        guidance="Either collect once with administrator rights from Settings, or ask an administrator to add "
+        guidance="Use Import Security log once to check current access. The optional reader is separate from this beta. "
+        "For ongoing access, ask an administrator about adding "
         "your account to the 'Event Log Readers' group (Computer Management > Local Users and Groups), "
         "then sign out and back in. Marked never changes audit policy itself.",
     ),

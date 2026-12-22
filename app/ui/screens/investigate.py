@@ -7,10 +7,10 @@ from datetime import datetime, timedelta
 from PySide6.QtCore import QDateTime, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QInputDialog,
-    QPlainTextEdit,
     QProgressBar,
     QSplitter,
     QVBoxLayout,
@@ -22,8 +22,9 @@ from app.forensics import plain_language as plain
 from app.forensics.chrome_history import case_sources
 from app.models.finding import Finding
 from app.services.collection import CollectionService
+from app.services.guided_review import Gap, compare_history, coverage_details, lead_observation, replay_limits
 from app.services.investigation import InvestigationResult, InvestigationService, preset_range
-from app.ui.components.app_starts import AppStarts, is_start
+from app.ui.components.app_starts import AppStarts
 from app.ui.components.event_table import EventListModel, EventTable
 from app.ui.components.inspector import Inspector, add_events_to_case
 from app.ui.components.widgets import (
@@ -40,6 +41,7 @@ from app.ui.components.widgets import (
 )
 from app.ui.context import AppContext
 from app.ui.dialogs.browser_preview import preview_visits
+from app.ui.dialogs.investigation_replay import ReplayDialog
 from app.ui.dialogs.recovery import preserve_copy
 from app.ui.tasks import run_task
 
@@ -108,6 +110,10 @@ class InvestigateScreen(QWidget):
         self._queued = False  # a newer request arrived while one was running
         self._lock_period: tuple[datetime, datetime] | None = None
         self._period_revision = 0
+        self._away_pending = False
+        self._gaps: list[Gap] = []
+        self._comparison = ""
+        self._pilot_revision = 0
         self._sources_expanded = False
         self._summary_expanded = False
         lay = QVBoxLayout(self)
@@ -285,12 +291,13 @@ class InvestigateScreen(QWidget):
     def _period_edited(self) -> None:
         self._period_revision += 1
         self._lock_period = None
+        self._away_pending = False
         if self.result is not None:
             self.save_btn.setEnabled(False)
             self.report_btn.setEnabled(False)
             self.status.setText("Period changed. Select Investigate to review it.")
 
-    def _choose_lock(self) -> None:
+    def _choose_lock(self, *, guided=False) -> None:
         revision = self._period_revision
         self.lock_preset.setEnabled(False)
 
@@ -298,7 +305,8 @@ class InvestigateScreen(QWidget):
             self.lock_preset.setEnabled(True)
             if revision != self._period_revision or self.running:
                 return
-            if pair is None:
+            if pair is None or pair[1].timestamp > utc_now():
+                self.start.setFocus()
                 self.status.setText("No matching lock and unlock in recent saved activity. Choose the times manually.")
                 return
             start, end = (event.timestamp for event in pair)
@@ -306,16 +314,30 @@ class InvestigateScreen(QWidget):
             self.start.setDateTime(to_qdt(start))
             self.end.setDateTime(to_qdt(end))
             self._lock_period = start, end
+            if guided:
+                self.run()
+                return
             self.status.setText(f"{pair[0].source} recorded both ends. Select Investigate to review this period.")
 
         def failed(message):
             self.lock_preset.setEnabled(True)
-            self.ctx.status_message.emit(f"Could not check saved locks. {message}")
+            if revision == self._period_revision:
+                self.status.setText(f"Could not check saved locks. Choose times manually. {message}")
 
         run_task(self, self.ctx.db_path, lambda repo, _: InvestigationService(repo).last_recorded_lock(), ready, failed)
 
-    def investigate_range(self, start: datetime, end: datetime) -> None:
+    def investigate_range(self, start: datetime | None, end: datetime | None) -> None:
         self._period_edited()
+        # Overview passes two empty boundaries to request the latest compatible saved pair.
+        if start is None or end is None:
+            self.ctx.navigate.emit("investigate")
+            if self.running:
+                self._away_pending = True
+                self._queued = True
+            else:
+                self.status.setText("Checking saved lock and unlock times…")
+                self._choose_lock(guided=True)
+            return
         self.start.setDateTime(to_qdt(start))
         self.end.setDateTime(to_qdt(min(end, utc_now())))
         self.ctx.navigate.emit("investigate")
@@ -356,9 +378,15 @@ class InvestigateScreen(QWidget):
 
         def work(repo, progress):
             progress("Reviewing activity for this period…" if simple else "Reading the selected period…")
-            return InvestigationService(repo, rules).investigate_period(start, end, CollectionService(repo))
+            review = InvestigationService(repo, rules).investigate_period(start, end, CollectionService(repo))
+            review.summary.append(replay_limits(review))
+            return review, coverage_details(repo, review)
 
-        run_task(self, self.ctx.db_path, work, self._done, self._failed, self.status.setText)
+        def ready(payload):
+            result, self._gaps = payload
+            self._done(result)
+
+        run_task(self, self.ctx.db_path, work, ready, self._failed, self.status.setText)
 
     def _failed(self, message: str) -> None:
         self.running = False
@@ -372,11 +400,20 @@ class InvestigateScreen(QWidget):
     def _run_queued(self) -> None:
         if self._queued:
             self._queued = False
-            self.run()
+            if self._away_pending:
+                self.investigate_range(None, None)
+            else:
+                self.run()
 
     def _show_period(self, result: InvestigationResult) -> None:
         period = f"{format_local(result.start, False)} to {format_local(result.end, False)}"
-        self.status.setText(f"Showing {period}." if self.ctx.simple else f"Investigated {period}.")
+        message = f"Showing {period}." if self.ctx.simple else f"Investigated {period}."
+        if self._lock_period == (result.start, result.end):
+            if any(iv.start == result.start and iv.end == result.end for iv in result.locked):
+                message += " Latest saved lock and unlock for the same session."
+            else:
+                message += " The new check could not confirm the saved pair. Review the gaps."
+        self.status.setText(message)
 
     def _done(self, result: InvestigationResult) -> None:
         self.running = False
@@ -386,6 +423,7 @@ class InvestigateScreen(QWidget):
             self._run_queued()
             return
         self.result = result
+        self._comparison = ""
         self.ctx.data_changed.emit()
         self._show_period(result)
         self.empty.setVisible(False)
@@ -393,6 +431,9 @@ class InvestigateScreen(QWidget):
         self.save_btn.setEnabled(True)
         self.report_btn.setEnabled(True)
         self._render()
+        self.report_scroll.verticalScrollBar().setValue(0)
+        if self.pilot.isChecked():
+            self._compare()
         selected = self._lock_period or (from_qdt(self.start.dateTime()), from_qdt(self.end.dateTime()))
         if selected != (result.start, result.end):
             self.mark_stale("Period changed")
@@ -413,13 +454,30 @@ class InvestigateScreen(QWidget):
         simple = self.ctx.simple
         clear_layout(self.report_lay)
         self.report_lay.addWidget(label("What happened" if simple else "Summary", "section"))
-        if simple and r.summary:
-            self.report_lay.addWidget(label(plain.plain_text(r.summary[0]), "body", wrap=True, selectable=True))
-            if len(r.summary) > 1:
+        fact, gap, selected = lead_observation(r)
+        self.lead = label(fact, "body", wrap=True, selectable=True)
+        self.limit = label(gap, "warning", wrap=True, selectable=True)
+        self.report_lay.addWidget(self.lead)
+        self.report_lay.addWidget(self.limit)
+        actions = FlowLayout(h_spacing=6, v_spacing=4)
+        if selected:
+            self.review_btn = button(f"Review {len(selected):,} " + ("event" if len(selected) == 1 else "events"),
+                                     compact=True)
+            self.review_btn.clicked.connect(lambda: self._selected_records(selected, "Supporting events"))
+            actions.addWidget(self.review_btn)
+        self.replay_btn = button("Replay activity", compact=True)
+        self.replay_btn.clicked.connect(self._replay)
+        actions.addWidget(self.replay_btn)
+        self.preserve_btn = button("Preserve this period…", compact=True)
+        self.preserve_btn.clicked.connect(lambda: self._preserve_period(r))
+        actions.addWidget(self.preserve_btn)
+        self.report_lay.addLayout(actions)
+        if simple:
+            if r.summary:
                 narrative = QWidget()
                 lines = QVBoxLayout(narrative)
                 lines.setContentsMargins(0, 0, 0, 0)
-                for line in r.summary[1:]:
+                for line in r.summary:
                     lines.addWidget(label(plain.plain_text(line), "body", wrap=True, selectable=True))
                 toggle = button("Activity summary", compact=True)
                 toggle.setCheckable(True)
@@ -441,8 +499,16 @@ class InvestigateScreen(QWidget):
         holder = QWidget()
         holder.setLayout(top)
         bl.addWidget(holder)
-        if simple and r.gaps:
-            bl.addWidget(label(plain.plain_text(r.gaps[0]), "body", wrap=True, selectable=True))
+        if self._gaps:
+            bl.addWidget(label("Review a gap", "subsection"))
+            self.gap_picker = QComboBox()
+            self.gap_picker.setAccessibleName("Coverage gaps by activity and time")
+            self.gap_picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            self.gap_picker.addItems([g.title for g in self._gaps])
+            self.gap_detail = label(self._gaps[0].detail, "secondary", wrap=True, selectable=True)
+            self.gap_picker.currentIndexChanged.connect(self._gap_changed)
+            bl.addWidget(self.gap_picker)
+            bl.addWidget(self.gap_detail)
         details = QWidget()
         dl = QVBoxLayout(details)
         dl.setContentsMargins(0, 0, 0, 0)
@@ -456,6 +522,13 @@ class InvestigateScreen(QWidget):
             bl.addWidget(toggle, 0, Qt.AlignmentFlag.AlignLeft)
             details.setVisible(self._sources_expanded)
         bl.addWidget(details)
+        for name, status in r.activity.items():
+            dl.addWidget(label(f"{name} · {status}", "body", wrap=True))
+        visits = f"{len(r.browser_visits):,} selected" if r.browser_visits else "No visits imported"
+        dl.addWidget(label(f"Browser history · {visits}", "body", wrap=True))
+        dl.addWidget(label("Counts describe saved events in this review. A missing entry cannot rule out activity.",
+                           "secondary", wrap=True))
+        dl.addWidget(divider())
         for c in r.coverage:
             row = FlowLayout(h_spacing=10, v_spacing=2)
             row.addWidget(label(plain.source_name(c.source_key, c.name, simple), "body"))
@@ -469,7 +542,7 @@ class InvestigateScreen(QWidget):
             note = plain.plain_note(c.note, c.state.value) if simple else c.note
             if note:
                 dl.addWidget(label(note, "secondary", wrap=True))
-        gaps = r.gaps[1:] if simple else r.gaps
+        gaps = r.gaps
         if gaps:
             dl.addWidget(divider())
             dl.addWidget(label("Other gaps in this period" if simple else "What this investigation cannot show",
@@ -479,6 +552,14 @@ class InvestigateScreen(QWidget):
         for n in r.collection_notes:
             bl.addWidget(label(plain.plain_text(n) if simple else n, "warning", wrap=True))
         self.report_lay.addWidget(box)
+
+        self.pilot = QCheckBox("Compare with local history (pilot)")
+        self.pilot.setChecked(self.ctx.repo.get_setting("history_pilot") is True)
+        self.pilot.toggled.connect(self._pilot_changed)
+        self.report_lay.addWidget(self.pilot)
+        self.comparison = label(self._comparison, "secondary", wrap=True, selectable=True)
+        self.comparison.setVisible(self.pilot.isChecked())
+        self.report_lay.addWidget(self.comparison)
 
         heading = f"Worth checking ({len(r.findings)})" if simple else f"Findings ({len(r.findings)})"
         self.report_lay.addWidget(label(heading, "section"))
@@ -496,21 +577,43 @@ class InvestigateScreen(QWidget):
         self.report_lay.addWidget(browser)
         if r.browser_visits:
             self.report_lay.addWidget(label(f"Selected browser visits ({len(r.browser_visits)})", "subsection"))
-            from app.forensics.correlation.timeline import lock_boundaries
-
-            boundaries = [(e.timestamp, f"{e.timestamp_utc}  {e.description}  ·  {e.source}")
-                          for e in [*lock_boundaries(r.events), *(e for e in r.events if is_start(e))]]
-            ordered = sorted(boundaries + [(v.timestamp, v.display()) for v in r.browser_visits])
-            review = QPlainTextEdit()
-            review.setReadOnly(True)
-            review.setAccessibleName("Selected visits and recorded activity")
-            review.setPlainText("\n".join(line for _, line in ordered))
-            self.report_lay.addWidget(review)
+            self.report_lay.addWidget(label("Open Replay activity to compare visits with saved events. "
+                                            "Synced visits may come from another device.", "secondary", wrap=True))
         self.report_lay.addWidget(AppStarts(r, self._app_group))
-        preserve = button("Preserve this period…")
-        preserve.clicked.connect(lambda: self._preserve_period(r))
-        self.report_lay.addWidget(preserve)
         self.report_lay.addStretch(1)
+
+    def _gap_changed(self, index):
+        if 0 <= index < len(self._gaps):
+            self.gap_detail.setText(self._gaps[index].detail)
+
+    def _replay(self):
+        self.replay = ReplayDialog(self, self.result, self._gaps, self.inspector.current)
+        self.replay.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.replay.open()
+
+    def _pilot_changed(self, enabled):
+        self.ctx.repo.set_setting("history_pilot", enabled)
+        self.comparison.setVisible(enabled)
+        if enabled:
+            self._compare()
+        else:
+            self._pilot_revision += 1
+            self._comparison = ""
+            self.comparison.clear()
+
+    def _compare(self):
+        result = self.result
+        self._pilot_revision += 1
+        revision = self._pilot_revision
+
+        def ready(text):
+            if self.result is result and revision == self._pilot_revision:
+                self._comparison = text
+                self.comparison.setText(text)
+
+        ready("Checking earlier local records…")
+        run_task(self, self.ctx.db_path, lambda repo, _: compare_history(repo, result), ready,
+                 lambda _: ready("Comparison skipped. Local history could not be checked."))
 
     def _preserve_period(self, result):
         if self.result is result and self.save_btn.isEnabled():
@@ -519,9 +622,13 @@ class InvestigateScreen(QWidget):
             self.ctx.status_message.emit("Review the selected period again before preserving it.")
 
     def _app_group(self, events):
+        self._selected_records(events, "App start records")
+
+    def _selected_records(self, events, title):
         self._focus = None
+        self._shown = len(events)
         self.model.set_events(events)
-        self.records_label.setText(f"App start records ({len(events):,})")
+        self.records_label.setText(f"{title} ({len(events):,})")
         self.show_all.show()
         if events:
             self.table.selectRow(0)

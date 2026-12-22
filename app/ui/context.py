@@ -41,12 +41,21 @@ class AppContext(QObject):
     def approve(self, widget, action: str, message: str) -> bool:
         """Each Windows consent applies only to the operation currently awaiting it."""
         if self._verifying:
+            self.status_message.emit("Another Windows verification is in progress. Try again when it finishes.")
             return False
+        guard = getattr(self, "view_lock", None)
+        if guard and guard.locked:
+            return False
+        generation = guard.generation if guard else 0
         self._verifying = True
         try:
             from app.services.recovery import backup_status
 
             result = windows_verification.verify(int(widget.window().winId()), message + " " + backup_status(self.repo))
+            if guard and (guard.locked or guard.generation != generation):
+                self.repo.record_action(action, "session_changed")
+                self.status_message.emit("The session changed. Review this action again.")
+                return False
             self.repo.record_action(action, result.name.lower())
             if result is windows_verification.Verification.VERIFIED:
                 return True

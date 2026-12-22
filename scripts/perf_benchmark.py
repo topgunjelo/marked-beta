@@ -56,6 +56,7 @@ def main() -> int:
     from app.core.timeutil import utc_now
     from app.forensics.rules.engine import evaluate
     from app.services.investigation import InvestigationService
+    from app.services.reports import data_from_case
     from app.storage.db import open_database
     from app.storage.repository import EventFilter, Repository
     from app.ui.components.event_table import PagedEventModel
@@ -69,7 +70,8 @@ def main() -> int:
         return value
 
     events = timed("Build synthetic events", lambda: build(args.events), f"{args.events:,} records")
-    tmp = Path(tempfile.mkdtemp(prefix="marked-perf-db-")) / "perf.db"
+    work = tempfile.TemporaryDirectory(prefix="marked-perf-db-")
+    tmp = Path(work.name) / "perf.db"
     repo = Repository(open_database(tmp))
 
     def insert():
@@ -94,12 +96,41 @@ def main() -> int:
           lambda: InvestigationService(repo).investigate(utc_now() - timedelta(days=1), utc_now()),
           lambda v: f"{len(v.events):,} records, {len(v.findings)} findings")
 
-    QApplication.instance() or QApplication([])
+    app = QApplication.instance() or QApplication([])
     model = PagedEventModel(repo)
     timed("Timeline model refresh", lambda: model.refresh(EventFilter()), lambda _v: f"{len(model.events)} loaded of {model.total:,}")
     timed("Timeline model fetch 10 more pages", lambda: [model.fetchMore() for _ in range(10)], lambda _v: f"{len(model.events):,} loaded")
     timed("Timeline new/removed check (each monitor pass)", model.changes, lambda v: f"{v[0]} new, {v[1]} removed")
 
+    timed("Latest lock pair", lambda: InvestigationService(repo).last_recorded_lock(), lambda v: "found" if v else "missing")
+    uids = [e.event_uid for e in events[:50_000]]
+    cid = timed("Save linked case", lambda: repo.create_case("Benchmark", event_uids=uids), f"{len(uids):,} links")
+    from app.ui.context import AppContext
+    from app.ui.screens.cases import CasesScreen
+    from app.ui.theme import ThemeManager
+
+    cases = CasesScreen(AppContext(repo, tmp, ThemeManager(app, "light")))
+    cases.resize(1024, 760)
+    cases.reload()
+    cases.show()
+    app.processEvents()
+
+    def paint_case():
+        cases.select_case(cid)
+        app.processEvents()
+        assert cases.model.total == len(uids)
+        cases.repaint()
+
+    timed("First case selection through repaint", paint_case, app.platformName())
+    cases.close()
+    timed("First case page", lambda: repo.query_events(EventFilter(case_id=cid), limit=300), lambda v: f"{len(v)} rows")
+    timed("Read case for export", lambda: data_from_case(repo, cid, False), lambda v: f"{len(v.events):,} events")
+    if sys.platform == "win32":
+        import win32api
+        import win32process
+
+        peak = win32process.GetProcessMemoryInfo(win32api.GetCurrentProcess())["PeakWorkingSetSize"]
+        print(f"Peak working set including synthetic input: {peak / 2**20:.1f} MiB")
     size = tmp.stat().st_size + (tmp.with_name(tmp.name + "-wal").stat().st_size if tmp.with_name(tmp.name + "-wal").exists() else 0)
     print(f"Machine: {platform.processor() or platform.machine()}, {platform.system()} {platform.release()}, "
           f"Python {platform.python_version()}")
@@ -108,6 +139,7 @@ def main() -> int:
     for name, ms, note in results:
         print(f"| {name} | {ms:,.1f} | {note} |")
     repo.conn.close()
+    work.cleanup()
     return 0
 
 

@@ -45,6 +45,7 @@ class OverviewData:
     devices: list[RecognisedDevice]
     device_error: str
     analysed: int = 0  # records the rules actually saw (capped at ANALYSIS_LIMIT, newest first)
+    origin_warning: str = ""
 
 
 def relative(dt: datetime | None) -> str:
@@ -90,11 +91,18 @@ class OverviewScreen(QWidget):
         self.status_line.setVisible(True)
         self.collect_btn = button("Collect now", shortcut_hint="F5")
         self.collect_btn.clicked.connect(lambda: ctx.monitor.collect_now())
-        self.investigate_btn = button("Investigate activity", primary=True, shortcut_hint="Ctrl+I")
+        self.investigate_btn = button("Investigate activity", shortcut_hint="Ctrl+I")
         self.investigate_btn.clicked.connect(lambda: ctx.navigate.emit("investigate"))
         header.add_action(self.collect_btn)
         header.add_action(self.investigate_btn)
         self.lay.addWidget(header)
+        self.away_btn = button("While I was away", primary=True)
+        self.away_btn.clicked.connect(lambda: ctx.investigate_range.emit(None, None))
+        away = QHBoxLayout()
+        away.addWidget(self.away_btn)
+        away.addWidget(label("Review the last matching lock and unlock, or choose the times yourself.",
+                             "secondary", wrap=True), 1)
+        self.lay.addLayout(away)
         self.first_review, guide = panel(margins=(16, 12, 16, 12), spacing=6)
         self.import_note = label("", "body", wrap=True)
         guide.addWidget(self.import_note)
@@ -226,6 +234,7 @@ class OverviewScreen(QWidget):
                 devices=devices,
                 device_error=err,
                 analysed=len(events),
+                origin_warning=repo.legacy_restore_warning(now - WINDOW, now),
             )
 
         run_task(self, self.ctx.db_path, work, self._loaded, self._failed)
@@ -259,10 +268,20 @@ class OverviewScreen(QWidget):
         if first:
             n = first["count"]
             note = f"Your first check saved {n:,} {'event' if n == 1 else 'events'}."
-            if first["signins_unavailable"]:
+            receipt = self.ctx.repo.get_setting("last_admin_import")
+            security = d.statuses.get("security")
+            readable_now = security and security["state"] in ("available", "empty")
+            if receipt:
+                n = receipt["new_signins"]
+                note += f" Latest one-time check saved {n:,} new sign-in {'record' if n == 1 else 'records'}."
+                if receipt.get("partial") or receipt.get("security_error"):
+                    note += " That check was incomplete. See Settings for details."
+                if security and not readable_now:
+                    note += " Background checks still lack access."
+            elif first["signins_unavailable"] and not readable_now:
                 note += " Windows sign-ins were unavailable. Open Settings to check access."
             if first["partial"]:
-                note += " Part of that check could not finish."
+                note += " The first check was incomplete."
             self.import_note.setText(note)
         self.update_status_line()
         review = [f for f in d.findings if f.severity.rank >= 2]
@@ -281,12 +300,15 @@ class OverviewScreen(QWidget):
         self.figures["sources"][0].setText(f"{readable} of {checked}")
 
         clear_layout(self.findings_box)
+        if d.origin_warning:
+            self.findings_box.addWidget(self._pad(label(d.origin_warning, "warning", wrap=True)))
         if not d.findings:
+            empty = ("Marked didn't notice anything worth checking in the last 7 days. Review the available sources."
+                     if simple else "No rule produced a finding in the reviewed records. Check evidence sources.")
+            if capped:
+                empty = f"No findings in the {scope}. Older activity was not reviewed. Investigate a shorter period."
             self.findings_box.addWidget(self._pad(label(
-                "Marked didn't notice anything worth checking in the last 7 days. It can only go by what it can see; "
-                "see What Marked can see." if simple else
-                "No rule produced a finding in the last 7 days. That reflects only the evidence Marked can read; "
-                "see evidence sources.", "secondary", wrap=True)))
+                empty, "secondary", wrap=True)))
         for f in d.findings[:7]:
             self.findings_box.addWidget(self._finding_row(f))
 

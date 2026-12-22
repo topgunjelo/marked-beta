@@ -9,6 +9,7 @@ from datetime import timedelta
 import pytest
 
 from app.core.timeutil import to_utc_iso
+from app.forensics.chrome_history import Visit
 from app.forensics.sources import EVIDENCE_SOURCES, OBSERVER
 from app.models.source import SourceState, SourceStatus
 from app.reporting.exports import verify_manifest
@@ -64,12 +65,36 @@ def test_denied_core_source_limits_coverage_even_with_security_and_observer(repo
         if source.channel != OBSERVER:
             repo.save_source_status(SourceStatus(source.key, source.name, source.channel, SourceState.AVAILABLE, "", start))
     service = InvestigationService(repo)
+    # A readable log alone does not establish which activity types Windows recorded.
+    repo.insert_events([failed(-2), process(-1, r"C:\Apps\earlier.exe")])
+    quiet = service.investigate(start, end)
+    assert quiet.coverage_level == "Partial"
+    assert any("program starts" in gap for gap in quiet.gaps)
+    assert any("sign-in attempts" in gap for gap in quiet.gaps)
+    assert not any("disabled" in gap for gap in quiet.gaps)
+    repo.insert_events([failed(1), process(2, r"C:\Apps\fixture.exe")])
     assert service.investigate(start, end).coverage_level == "Broad"
 
     repo.save_source_status(SourceStatus("system", "Windows System log", "System", SourceState.ACCESS_DENIED))
     r = service.investigate(start, end)
     assert r.coverage_level == "Partial"
     assert any("System log could not be read" in gap for gap in r.gaps)
+
+
+def test_sysmon_program_start_and_saved_signins_survive_missing_current_access(repo):
+    from tests.fixtures import make
+
+    repo.insert_events([failed(0), make("Microsoft-Windows-Sysmon", 1, 3,
+                                        {"Image": r"C:\Apps\fixture.exe", "User": "FIXTURE\\alex"})])
+    repo.save_source_status(SourceStatus("security", "Security", "Security", SourceState.ACCESS_DENIED))
+    result = InvestigationService(repo).investigate(BASE, BASE + timedelta(hours=1))
+    assert result.coverage_level == "Partial"
+    assert not any("No program starts" in gap for gap in result.gaps)
+    assert "Sysmon" in result.activity["Programs started"]
+    assert "Saved" in result.activity["Sign-in attempts"]
+    assert "unavailable" in result.activity["Sign-in attempts"]
+    assert "Not checked" in result.activity["USB and devices"]
+    assert any("saved" in gap.lower() for gap in result.gaps if "Security log" in gap)
 
 
 def test_empty_period_never_claims_nothing_happened(repo):
@@ -105,6 +130,39 @@ def test_case_with_no_findings_retains_reviewed_evidence_and_rejects_incomplete_
     assert repo.case_ids() == [case]
 
 
+def test_separate_sessions_keep_findings_and_overlap_is_excluded(repo):
+    events = [lock(0, session="A"), failed(1), lock(2, False, "A"),
+              lock(3, session="B"), failed(4), lock(5, False, "B")]
+    repo.insert_events(events)
+    svc = InvestigationService(repo)
+    result = svc.investigate(BASE, BASE + timedelta(hours=1))
+    assert len(result.locked) == 2
+    assert [f.event_uids for f in result.findings if f.rule_id == "R004"] == [
+        [events[i].event_uid for i in indices] for indices in ((0, 2, 1), (3, 5, 4))]
+    repo.insert_events([lock(6, session="C"), lock(7, session="D"), usb(8),
+                        lock(9, False, "D"), lock(10, False, "C")])
+    result = svc.investigate(BASE, BASE + timedelta(hours=1))
+    assert len(result.locked) == 2
+    assert len([f for f in result.findings if f.rule_id == "R004"]) == 2
+    assert any("different session details" in gap for gap in result.gaps)
+    assert [e.event_uid for e in svc.last_recorded_lock()] == [events[3].event_uid, events[5].event_uid]
+
+
+@pytest.mark.parametrize("missing", ["lock", "unlock", "session"])
+def test_incomplete_session_is_visible_but_does_not_prove_locked_activity(repo, missing):
+    session = "" if missing == "session" else "0x41"
+    events = [lock(1, session=session), usb(2), lock(3, False, session)]
+    if missing != "session":
+        events.pop(0 if missing == "lock" else 2)
+    repo.insert_events(events)
+    service = InvestigationService(repo)
+    result = service.investigate(BASE, BASE + timedelta(hours=1))
+    assert len(result.events) == len(events)
+    assert not result.locked and not any(f.rule_id == "R004" for f in result.findings)
+    assert any("incomplete" in gap for gap in result.gaps)
+    assert service.last_recorded_lock() is None
+
+
 def test_different_sessions_do_not_create_a_locked_activity_finding(repo):
     repo.insert_events([lock(0, session="0x1"), usb(10), lock(30, False, session="0x2")])
     result = InvestigationService(repo).investigate(BASE, BASE + timedelta(hours=1))
@@ -123,6 +181,82 @@ def test_export_receipt_is_specific_to_original_manifest(repo, tmp_path):
     assert verify_manifest(manifest, ["report.json"], saved_digest=first.manifest_digest) == [manifest.name]
     manifest.write_bytes(b" " * 2049)
     assert verify_manifest(manifest) == [manifest.name]
+
+
+def test_period_report_keeps_background_evidence_referenced_by_a_finding(repo, tmp_path):
+    flagged = process(1, r"C:\Windows\Temp\setup.exe", "SYSTEM")
+    routine = process(2, r"C:\Windows\System32\svchost.exe", "SYSTEM")
+    repo.insert_events([flagged, routine])
+    review = InvestigationService(repo).investigate(BASE, BASE + timedelta(hours=1))
+    assert not review.notable_events
+    assert review.findings[0].event_uids == [flagged.event_uid]
+    data = data_from_investigation(review, "Trace", False)
+    output = write_report(data, tmp_path, {"json", "csv", "pdf"}, False)
+    doc = json.loads((output.folder / "report.json").read_text(encoding="utf-8"))
+    assert [row["event_uid"] for row in doc["events"]] == [flagged.event_uid]
+    assert doc["findings"][0]["event_uids"] == [flagged.event_uid]
+    assert "raw_event" not in doc["events"][0]
+    with (output.folder / "events.csv").open(encoding="utf-8-sig", newline="") as stream:
+        assert [row["event_uid"] for row in csv.DictReader(stream)] == [flagged.event_uid]
+    assert any("background" in line for line in doc["summary"])
+    assert data.summary != review.summary
+
+
+def test_report_identifies_missing_supporting_record_without_inventing_a_row(repo, tmp_path):
+    event = cleared(1)
+    repo.insert_events([event])
+    review = InvestigationService(repo).investigate(BASE, BASE + timedelta(hours=1))
+    case_id = repo.create_case("Earlier case", findings=review.findings)
+    repo.delete_all_events()
+    data = data_from_case(repo, case_id, False)
+    assert data.missing_references() == [event.event_uid]
+    out = write_report(data, tmp_path, {"json", "pdf"}, False)
+    doc = json.loads((out.folder / "report.json").read_text(encoding="utf-8"))
+    assert doc["events"] == []
+    assert doc["missing_supporting_event_uids"] == [event.event_uid]
+
+
+def test_pdf_limit_is_visible_and_names_only_exported_companions(repo, tmp_path, monkeypatch, qapp):
+    from PySide6.QtPdf import QPdfDocument
+
+    from app.reporting import pdf_report
+
+    monkeypatch.setattr(pdf_report, "MAX_TIMELINE_ROWS", 1)
+    repo.insert_events([cleared(1), cleared(2)])
+    r = InvestigationService(repo).investigate(BASE, BASE + timedelta(hours=1))
+    for formats in ({"pdf"}, {"pdf", "csv"}):
+        data = data_from_investigation(r, "Limited", False)
+        folder = write_report(data, tmp_path, formats).folder
+        pdf = QPdfDocument()
+        assert pdf.load(str(folder / "report.pdf")) == QPdfDocument.Error.None_
+        text = " ".join(pdf.getAllText(i).text() for i in range(pdf.pageCount()))
+        pdf.close()
+        assert "first 1 of 2 records and omits 1" in " ".join(text.split())
+        assert ("events.csv" in text) == ("csv" in formats)
+        assert "report.json" not in text
+
+
+def test_restricted_destination_and_disk_full_allow_retry(repo, tmp_path, monkeypatch):
+    from app.services import reports
+
+    scenario(repo)
+    r = InvestigationService(repo).investigate(BASE, BASE + timedelta(hours=3))
+    data = data_from_investigation(r, "Scenario", False)
+    existing = tmp_path / "keep.txt"
+    existing.write_text("keep")
+    original = set(tmp_path.iterdir())
+    with pytest.raises(ReportError, match="create the report folder"):
+        write_report(data, existing, {"json"})
+
+    def full(*args, **kwargs):
+        raise OSError(28, "disk full")
+
+    with monkeypatch.context() as m:
+        m.setattr(reports.exports, "write_csv", full)
+        with pytest.raises(ReportError, match="disk full"):
+            write_report(data, tmp_path, {"csv", "json"})
+    assert set(tmp_path.iterdir()) == original and existing.read_text() == "keep"
+    assert write_report(data, tmp_path, {"csv", "json"}).folder.is_dir()
 
 
 def test_report_export_all_formats_and_verification(repo, tmp_path):
@@ -146,6 +280,31 @@ def test_report_export_all_formats_and_verification(repo, tmp_path):
     assert verify_manifest(out.folder / "SHA256SUMS.txt") == ["events.csv"]
 
 
+@pytest.mark.parametrize(("event_count", "visit_count", "formats"), [
+    (0, 1, {"csv"}), (1, 2, {"pdf", "json", "csv"}), (1, 0, {"csv", "json"}),
+])
+def test_csv_report_handles_selected_visits_and_quoted_notes(repo, tmp_path, event_count, visit_count, formats):
+    events = [failed(i) for i in range(event_count)]
+    repo.insert_events(events)
+    result = InvestigationService(repo).investigate(BASE, BASE + timedelta(hours=1))
+    data = data_from_investigation(result, "Browser report", False)
+    data.browser_visits = [Visit(BASE, f"demo{i}.example", "local").fields() for i in range(visit_count)]
+    for event in events:
+        data.event_notes[event.event_uid] = 'Note, "quoted"\nMañana'
+    out = write_report(data, tmp_path, formats, False)
+    with (out.folder / "events.csv").open(encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == event_count + visit_count
+    assert [r["description"] for r in rows[event_count:]] == [
+        f"demo{i}.example (local)" for i in range(visit_count)]
+    if events:
+        assert rows[0]["note"] == 'Note, "quoted"\nMañana'
+    if "json" in formats:
+        doc = json.loads((out.folder / "report.json").read_text(encoding="utf-8"))
+        assert doc.get("browser_visits", []) == data.browser_visits
+    assert verify_manifest(out.files[-1], saved_digest=out.manifest_digest) == []
+
+
 def test_csv_neutralises_formula_injection(repo, tmp_path):
     e = process(0, r"C:\x\=HYPERLINK(evil).exe")
     e.description = "=cmd|' /C calc'!A0"
@@ -166,6 +325,42 @@ def test_case_report_contains_notes_and_evidence(repo, tmp_path):
     out = write_report(data, tmp_path, {"json", "pdf"})
     doc = json.loads((out.folder / "report.json").read_text(encoding="utf-8"))
     assert doc["case_id"] == cid and doc["events"][0]["note"] == "first failure"
+
+
+@pytest.mark.parametrize("failure", ["bad_csv", "bad_json", "full_disk", "failed_checksum"])
+def test_failed_validation_leaves_no_report_or_partial_files(repo, tmp_path, monkeypatch, failure):
+    from app.reporting import exports
+
+    repo.insert_events([failed(1)])
+    data = data_from_investigation(InvestigationService(repo).investigate(BASE, BASE + timedelta(hours=1)), "Test", False)
+    folder = tmp_path / "reports"
+    folder.mkdir()
+    existing = folder / "keep.txt"
+    existing.write_text("original", encoding="utf-8")
+    with monkeypatch.context() as patch:
+        if failure == "failed_checksum":
+            patch.setattr(exports, "verify_manifest", lambda *args, **kwargs: ["report.json"])
+        else:
+            name = "write_csv" if failure == "bad_csv" else "write_json"
+            original = getattr(exports, name)
+
+            def interrupted(data, path, include):
+                original(data, path, include)
+                if failure == "full_disk":
+                    raise OSError("disk full")
+                # Keep every row but replace its identity before manifest creation.
+                path.write_bytes(path.read_bytes().replace(data.events[0].event_uid.encode(), b"0" * 32))
+
+            patch.setattr(exports, name, interrupted)
+        with pytest.raises(ReportError):
+            write_report(data, folder, {"csv", "json"}, False)
+    assert list(folder.iterdir()) == [existing]
+    assert existing.read_text(encoding="utf-8") == "original"
+    out = write_report(data, folder, {"csv", "json"}, False)
+    assert all(p.is_file() and p.parent == out.folder for p in out.files)
+    with pytest.raises(ReportError):
+        write_report(data, folder, {"csv", "json"}, False)
+    assert verify_manifest(out.files[-1], saved_digest=out.manifest_digest) == []
 
 
 def test_report_needs_a_format_and_a_writable_folder(repo, tmp_path):

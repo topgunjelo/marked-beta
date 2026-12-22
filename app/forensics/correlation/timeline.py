@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -59,30 +60,44 @@ def _pair(events: list[Event], is_start, is_end, kind: str) -> list[Interval]:
     return intervals
 
 
-def _lock_candidates(events: list[Event]) -> list[Interval]:
-    """Infer a workstation interval only when the boundary records have compatible contexts."""
-    boundaries = lock_boundaries(events)
-    for channel, field in ((SECURITY, "TargetLogonId"), (OBSERVER, "session_id")):
-        same_source = [e for e in boundaries if e.channel == channel]
-        sessions = {e.fields[field] for e in same_source if e.fields.get(field) not in (None, "", "-")}
-        accounts = {e.account.casefold() for e in same_source if e.account}
-        if len(sessions) > 1 or len(accounts) > 1:
-            return []  # Overlapping user sessions cannot establish one workstation-wide interval.
-    computers = {e.computer.casefold() for e in boundaries if e.computer}
-    accounts = {e.account.casefold() for e in boundaries if e.account}
-    if len(computers) > 1 or len(accounts) > 1:
-        # Different sources may describe the same transition under different account contexts.
-        # Keep complete, single-source pairs only. Never splice incompatible endpoints together.
-        for channel in (SECURITY, OBSERVER):
-            same_source = [e for e in boundaries if e.channel == channel]
-            if len({e.computer.casefold() for e in same_source}) > 1:
-                continue
-            pairs = _pair(same_source, _is_lock, _is_unlock, "locked")
-            complete = [iv for iv in pairs if iv.start is not None and iv.end is not None]
-            if complete:
-                return complete
-        return []
-    return _pair(boundaries, _is_lock, _is_unlock, "locked")
+def _source_locks(events: list[Event], field: str) -> tuple[list[Interval], bool]:
+    """A conflicting overlap invalidates that stretch, not independent sessions before or after it."""
+    active: dict[tuple[str, str, str], Event] = {}
+    intervals = []
+    conflict = skipped = False
+    for index, event in enumerate(events):
+        key = (event.computer.strip().casefold(), (event.account or "").strip().casefold(),
+               str(event.fields.get(field) or "").strip().casefold())
+        if any(part in ("", "-", "unknown") for part in key):
+            skipped = True
+            active.clear()
+            conflict = False
+            continue
+        if _is_lock(event):
+            active.setdefault(key, event)
+            if len(active) > 1:
+                conflict = skipped = True
+            continue
+        if not active:
+            if index == 0:
+                intervals.append(Interval("locked", None, event.timestamp, None, event.event_uid, event.source))
+            continue
+        before = active.pop(key, None)
+        if before is None:
+            active.clear()
+            skipped = True
+        elif not conflict:
+            if before.timestamp < event.timestamp and not session_break(before, event):
+                intervals.append(Interval("locked", before.timestamp, event.timestamp,
+                                          before.event_uid, event.event_uid, before.source))
+            else:
+                skipped = True
+        if not active:
+            conflict = False
+    if active and not conflict:
+        before = next(iter(active.values()))
+        intervals.append(Interval("locked", before.timestamp, None, before.event_uid, None, before.source))
+    return intervals, skipped
 
 
 def session_break(before: Event, after: Event) -> bool:
@@ -100,21 +115,66 @@ def session_break(before: Event, after: Event) -> bool:
 
 
 def lock_intervals(events: list[Event]) -> list[Interval]:
-    candidates = _lock_candidates(events)
-    if not candidates:
-        return []
-    by_uid = {e.event_uid: e for e in events}
-    boundaries = {("Microsoft-Windows-Kernel-General", 12), ("Microsoft-Windows-Kernel-General", 1),
-                  ("Microsoft-Windows-Kernel-Power", 41), ("Microsoft-Windows-Security-Auditing", 4616)}
-    breaks = [e.timestamp for e in events if (e.provider, e.event_id) in boundaries]
-    kept = []
-    for iv in candidates:
-        if any((iv.start is None or iv.start <= boot) and (iv.end is None or boot <= iv.end) for boot in breaks):
+    """Include open boundaries for callers displaying individual observations."""
+    return review_locks(events, include_open=True)[0]
+
+
+def review_locks(events: list[Event], *, include_open: bool = False) -> tuple[list[Interval], bool]:
+    """Return defensible intervals and whether any boundaries had to be rejected."""
+    locks = lock_boundaries(events)
+    if not locks:
+        return [], False
+    candidates = []
+    skipped = False
+    for channel, field in ((SECURITY, "TargetLogonId"), (OBSERVER, "session_id")):
+        source = [e for e in locks if e.channel == channel]
+        pairs, rejected = _source_locks(source, field)
+        skipped |= rejected
+        candidates.extend(pairs)
+    # Never join half-pairs from different sources. Prefer a complete Windows pair
+    # over duplicate observer notifications, which can arrive a little later.
+    by_uid = {e.event_uid: e for e in locks}
+    candidates.sort(key=lambda iv: iv.start or events[0].timestamp)
+    transitions = {("Microsoft-Windows-Kernel-General", 12), ("Microsoft-Windows-Kernel-General", 1),
+                   ("Microsoft-Windows-Kernel-Power", 41), ("Microsoft-Windows-Security-Auditing", 4616)}
+    breaks = [e.timestamp for e in events if (e.provider, e.event_id) in transitions]
+    mixed = len({e.channel for e in locks}) > 1
+    kept: list[Interval] = []
+    index = 0
+    while index < len(candidates):
+        iv = candidates[index]
+        start = iv.start or events[0].timestamp
+        end = iv.end or events[-1].timestamp
+        index += 1
+        if (mixed or not include_open) and (iv.start is None or iv.end is None):
+            skipped = True
             continue
-        if iv.start_uid and iv.end_uid and session_break(by_uid[iv.start_uid], by_uid[iv.end_uid]):
+        # Reject an entire cluster of incompatible overlaps, including nested intervals.
+        overlaps = []
+        while index < len(candidates) and (candidates[index].start or events[0].timestamp) < end:
+            other = candidates[index]
+            index += 1
+            if (mixed or not include_open) and (other.start is None or other.end is None):
+                skipped = True
+                continue
+            end = max(end, other.end or events[-1].timestamp)
+            overlaps.append(other)
+        if overlaps:
+            other = overlaps[0]
+            if (len(overlaps) != 1 or not iv.start or not iv.end or not other.start or not other.end
+                    or iv.source == other.source
+                    or abs((iv.start - other.start).total_seconds()) > 5
+                    or abs((iv.end - other.end).total_seconds()) > 5):
+                skipped = True
+                continue
+            if by_uid[other.start_uid].channel == SECURITY:
+                iv = other
+        idx = bisect_left(breaks, start)
+        if idx < len(breaks) and breaks[idx] <= end:
+            skipped = True
             continue
         kept.append(iv)
-    return kept
+    return kept, skipped
 
 
 def lock_boundaries(events: list[Event]) -> list[Event]:

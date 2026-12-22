@@ -29,6 +29,7 @@ from app.ui.components.inspector import Inspector, add_events_to_case
 from app.ui.components.widgets import EmptyState, FilterCombo, FlowLayout, PageHeader, button, label
 from app.ui.context import AppContext
 from app.ui.dialogs.compare_records import CompareRecordsDialog, record_identity
+from app.ui.tasks import run_task
 
 PERIODS = [("All time", None), ("Last hour", timedelta(hours=1)), ("Last 24 hours", timedelta(days=1)),
            ("Last 7 days", timedelta(days=7)), ("Last 30 days", timedelta(days=30))]
@@ -135,6 +136,11 @@ class TimelineScreen(QWidget):
         self.save_view_btn = button("Bookmark view for case…")
         self.save_view_btn.clicked.connect(self._choose_bookmark_case)
         toggles.addWidget(self.save_view_btn)
+        self.tools = button("Investigator tools")
+        tools_menu = QMenu(self.tools)
+        tools_menu.aboutToShow.connect(self._build_tools)
+        self.tools.setMenu(tools_menu)
+        toggles.addWidget(self.tools)
         lay.addLayout(toggles)
         self.pin_row = QWidget()
         pin_layout = QHBoxLayout(self.pin_row)
@@ -201,6 +207,7 @@ class TimelineScreen(QWidget):
     # --- Simple / Advanced ----------------------------------------------------------------------
 
     def _apply_wording(self, simple: bool) -> None:
+        self.tools.setVisible(not simple)
         self.compare_btn.setVisible(not simple)
         self.pin_row.setVisible(not simple and self._pinned_uid is not None)
         self._compare_state()
@@ -319,6 +326,9 @@ class TimelineScreen(QWidget):
             self.bookmarked.setChecked(bookmarked)
 
     def _show_scope(self, scope: EventFilter, caption: str) -> None:
+        if self._scope.case_id != scope.case_id:
+            self._unpin()
+        self.inspector.case_id = scope.case_id
         self._scope, self._scope_caption = scope, caption
         trail = ["Timeline", *(v.caption for v in self._history if v.caption), caption]
         self.breadcrumb.setText("  ›  ".join(trail))
@@ -333,11 +343,97 @@ class TimelineScreen(QWidget):
         self._show_scope(EventFilter(event_ids=(4624, 4625)), "Saved sign-ins")
         self.refresh()
 
+    def _build_tools(self):
+        menu = self.tools.menu()
+        menu.clear()
+        menu.addAction("Save current search…", self._save_query)
+        queries = self.ctx.repo.get_setting("timeline_queries", {})
+        saved = menu.addMenu("Saved searches")
+        saved.setEnabled(bool(queries))
+        for name in queries:
+            entry = saved.addMenu(name.replace("&", "&&"))
+            entry.addAction("Run search", lambda _checked=False, name=name: self._run_query(name))
+            entry.addAction("Forget search", lambda _checked=False, name=name: self._forget_query(name))
+        menu.addAction("Browse a case…", self._browse_case)
+        menu.addAction("Compare two periods…", self._compare_periods)
+        menu.addSeparator()
+        current = self.inspector.current
+        for text, kind, enabled in (
+            ("Account history", "account", current and current.account),
+            ("Device history", "device", current and current.fields.get("DeviceInstanceId")),
+            ("Parent and child starts", "family", current and current.process_id),
+            ("Collection history", "origin", current),
+        ):
+            action = menu.addAction(text, lambda _checked=False, kind=kind: self._find_related(kind))
+            action.setEnabled(bool(enabled))
+
+    def _save_query(self):
+        name, ok = QInputDialog.getText(self, "Save search", "Name for these filters on this PC")
+        name = name.strip()
+        if not ok or not name:
+            return
+        queries = self.ctx.repo.get_setting("timeline_queries", {})
+        if name in queries or len(name) > 64 or len(queries) >= 30 or self._scope.uids is not None:
+            self.ctx.status_message.emit("Use a unique name of up to 64 characters. Save up to 30 searches outside process links.")
+            return
+        view = self._bookmark_view()
+        view.update(selected=[], current=None, pinned=None)
+        view["relative"] = self.period.currentIndex() if isinstance(self.period.currentData(), timedelta) else None
+        queries[name] = view
+        self.ctx.repo.set_setting("timeline_queries", queries)
+        self.ctx.status_message.emit("Saved in Investigator tools → Saved searches.")
+
+    def _run_query(self, name):
+        view = self.ctx.repo.get_setting("timeline_queries", {}).get(name)
+        if view:
+            self._apply_view(view)
+
+    def _forget_query(self, name):
+        repo = self.ctx.repo
+        queries = repo.get_setting("timeline_queries", {})
+        queries.pop(name, None)
+        repo.set_setting("timeline_queries", queries)
+        repo.mark_scrub_pending()
+
+    def _browse_case(self):
+        cases = {f"{c.case_id} · {c.title[:60]}": c.case_id for c in self.ctx.repo.list_cases()}
+        if not cases:
+            self.ctx.status_message.emit("Save a case first to browse its evidence.")
+            return
+        name, ok = QInputDialog.getItem(self, "Browse case evidence", "Limit results to this case", list(cases), 0, False)
+        if ok:
+            self._open_scope(EventFilter(case_id=cases[name]), f"Case {cases[name]}")
+
+    def _compare_periods(self):
+        from app.ui.dialogs.period_comparison import PeriodComparison
+        PeriodComparison(self, self.current_filter()).exec()
+
+    def _family(self, event):
+        from app.services.research import lineage
+        cid = self._scope.case_id
+        def done(links):
+            if self._scope.case_id != cid or self.inspector.current is not event:
+                return
+            if not links.uids:
+                self.ctx.status_message.emit(links.note)
+                return
+            self._open_scope(EventFilter(case_id=cid, uids=links.uids), links.note)
+        run_task(self, self.ctx.db_path, lambda repo, _: lineage(repo, event, cid), done, self.ctx.status_message.emit)
+
     def _find_related(self, kind: str) -> None:
         event = self.inspector.current
         if event is None:
             return
-        if kind == "account" and event.account:
+        if kind == "origin":
+            from app.ui.dialogs.period_comparison import show_origins
+            show_origins(self, event)
+            return
+        if kind == "family":
+            self._family(event)
+            return
+        if kind == "device" and (device := event.fields.get("DeviceInstanceId")):
+            scope, caption = EventFilter(device_id=device), f"Device · {device}"
+        elif kind == "account" and event.account:
             scope, caption = EventFilter(account=event.account), f"Account · {event.account}"
         elif kind == "process" and event.process_name:
             scope, caption = EventFilter(process_name=event.process_name), f"Process · {event.process_name}"
@@ -347,6 +443,12 @@ class TimelineScreen(QWidget):
             caption = f"Within 30 minutes of {format_local(event.timestamp)}"
         else:
             return
+        scope.computer = event.computer
+        scope.case_id = self._scope.case_id
+        prefix = f"Case {scope.case_id}" if scope.case_id else "Local"
+        self._open_scope(scope, f"{prefix} · {event.computer} · {caption}")
+
+    def _open_scope(self, scope, caption):
         self._history.append(ResultsView(
             self._scope, self._scope_caption, self._position(keep_position=True), self.search.text(),
             tuple(c.currentIndex() for c in (self.period, self.category, self.severity, self.source)),
@@ -385,7 +487,7 @@ class TimelineScreen(QWidget):
         if self._scope.start is not None:
             start = max(start, self._scope.start) if start else self._scope.start
         return replace(
-            self._scope, start=start, end=end,
+            self._scope, start=start, end=end, local_only=self._scope.case_id is None,
             categories={self.category.currentData()} if self.category.currentData() else set(),
             severities=sevs,
             channels={self.source.currentData()} if self.source.currentData() else set(),
@@ -477,7 +579,9 @@ class TimelineScreen(QWidget):
             "bookmarked": self.bookmarked.isChecked(), "newest_first": self.model.newest_first,
             "scope": {"start": to_utc_iso(scope.start) if scope.start else None,
                       "end": to_utc_iso(scope.end) if scope.end else None, "account": scope.account,
-                      "process_name": scope.process_name, "event_ids": scope.event_ids},
+                      "process_name": scope.process_name, "event_ids": scope.event_ids,
+                      "case_id": scope.case_id, "computer": scope.computer, "device_id": scope.device_id,
+                      "uids": scope.uids},
             "caption": self._scope_caption, "selected": [e.event_uid for e in self.table.selected_events()],
             "current": self.inspector.current.event_uid if self.inspector.current else None,
             "pinned": self._pinned_uid,
@@ -488,8 +592,16 @@ class TimelineScreen(QWidget):
         if not isinstance(view, dict) or view.get("version") != 1:
             self.ctx.status_message.emit("This case’s Timeline bookmark is unavailable.")
             return
+        self._apply_view(view)
+
+    def _apply_view(self, view):
         saved = view["scope"]
+        if saved.get("case_id") and not self.ctx.repo.get_case(saved["case_id"]):
+            self.ctx.status_message.emit("The case for this search is unavailable.")
+            return
         scope = EventFilter(account=saved["account"], process_name=saved["process_name"],
+                            case_id=saved.get("case_id"), computer=saved.get("computer"), device_id=saved.get("device_id"),
+                            uids=saved.get("uids"),
                             event_ids=tuple(saved["event_ids"]),
                             start=from_utc_iso(saved["start"]) if saved["start"] else None,
                             end=from_utc_iso(saved["end"]) if saved["end"] else None)
@@ -497,17 +609,17 @@ class TimelineScreen(QWidget):
         with QSignalBlocker(self.period):
             if self.period.count() > len(PERIODS):
                 self.period.removeItem(len(PERIODS))
-            bounds = view["period"]
+            bounds = None if view.get("relative") else view["period"]
             if bounds:
                 self.period.addItem("Bookmarked period", bounds)
                 self.period.setItemData(len(PERIODS), " to ".join(format_local(from_utc_iso(t)) for t in bounds),
                                         Qt.ItemDataRole.ToolTipRole)
-        combos = (len(PERIODS) if bounds else 0, self.category.findData(view["category"]),
+        combos = (len(PERIODS) if bounds else view.get("relative") or 0, self.category.findData(view["category"]),
                   self.severity.findData(view["severity"]), self.source.findData(view["source"]))
         self._set_controls(view["search"], combos, view["background"], view["bookmarked"])
         self._show_scope(scope, view["caption"])
         self._unpin()
-        pinned = self.ctx.repo.get_event(view["pinned"]) if view["pinned"] else None
+        pinned = self.ctx.repo.get_event(view["pinned"], case_id=scope.case_id) if view["pinned"] else None
         if pinned:
             self._set_pin(pinned)
         selected = view["selected"]
@@ -599,7 +711,7 @@ class TimelineScreen(QWidget):
             uids.insert(0, self._pinned_uid)
         if len(uids) != 2 or uids[0] == uids[1]:
             return
-        a, b = (self.ctx.repo.get_event(uid) for uid in uids)
+        a, b = (self.ctx.repo.get_event(uid, case_id=self._scope.case_id) for uid in uids)
         if a is None or b is None:
             if a is None and self._pinned_uid:
                 self._unpin()

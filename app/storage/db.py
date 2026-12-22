@@ -134,6 +134,28 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX idx_observations_end ON source_observations(end_utc);
     """,
+    # v5 — older stores did not record which rows arrived via restore.
+    # Preserve those rows as-is. New restores are visible only through explicit references.
+    """
+    ALTER TABLE events ADD COLUMN restored_only INTEGER NOT NULL DEFAULT 0 CHECK(restored_only IN (0,1));
+    CREATE INDEX idx_restored_events ON events(event_uid) WHERE restored_only=1;
+    """,
+    # v6 — keep each restored case's acquisition metadata when a local observation
+    # shares the same evidence. Old restore-only rows still have their original values.
+    """
+    CREATE TABLE case_acquisitions (
+        case_id TEXT NOT NULL REFERENCES cases(case_id) ON DELETE CASCADE,
+        event_uid TEXT NOT NULL REFERENCES events(event_uid) ON DELETE CASCADE,
+        collected_at TEXT,
+        collector_version TEXT NOT NULL,
+        timestamp_local TEXT NOT NULL,
+        PRIMARY KEY (case_id, event_uid)
+    );
+    CREATE INDEX idx_acquisitions_uid ON case_acquisitions(event_uid);
+    INSERT INTO case_acquisitions
+        SELECT ce.case_id, e.event_uid, e.collected_at, e.collector_version, e.timestamp_local
+        FROM case_events ce JOIN events e USING(event_uid) WHERE e.restored_only=1;
+    """,
 ]
 
 SCHEMA_VERSION = len(MIGRATIONS)
@@ -179,6 +201,18 @@ def migrate(conn: sqlite3.Connection) -> int:
                     conn.execute(statement)
             if current == 1 and version == 1:
                 Repository(conn).set_setting(SCRUB_PENDING, "vacuum")
+            if version == 4 and current:
+                repo = Repository(conn)
+                actions = repo.get_setting("sensitive_action_history", [])
+                if isinstance(actions, list) and any(
+                    isinstance(a, dict) and a.get("action") == "restore_copy" and a.get("result") == "completed"
+                    for a in actions
+                ):
+                    first, last = repo.time_bounds()
+                    if first and last:
+                        repo.observe("Marked", "migration", "legacy_restore", first, last,
+                                     "An older restore may have mixed events from another PC into this history. "
+                                     "Check the computer on each event before relying on a connection.")
             conn.execute(f"PRAGMA user_version = {version + 1}")
             conn.execute("COMMIT")
         except sqlite3.Error as exc:

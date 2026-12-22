@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.0 · Windows beta
+
+Includes the protection work planned for 0.1.8. There was no separate public 0.1.8 release.
+
+- Open the latest reliable lock period from Overview, inspect the leading observation and recorded gaps, and replay the events. Optional local history comparison skips sparse or uncertain evidence.
+- Save and rerun Advanced searches. Compare time windows, follow accounts and devices, and inspect collection history. Process family links require compatible Sysmon records and a known startup.
+- Opt into a Windows viewing lock. Destructive actions still need their own approval. Recheck case revisions when applying a confirmed removal.
+- Review identifying information before sharing. Save a separate receipt from Cases or Reports and check a moved report without the original profile.
+- Check copy freshness, confirm the saved recovery key and optionally schedule up to seven encrypted versions of a single case during the current session.
+- Keep schema 6 and all 0.1.7 migration precautions. The optional privileged reader is excluded from the standard package.
+
+## 0.1.7 · Local candidate, unpublished
+
+- Bundle runtime and library notices. Omit unused Qt Virtual Keyboard and PDF image plugins. Add installer preflight and an isolated portable upgrade check.
+
+- Match sign-ins within one computer and account. Keep sequential sessions separate and skip incomplete or conflicting lock intervals when making findings.
+- Keep newly restored events in their cases until independently observed. Preserve case-specific collection details and explain conflicting IDs. Flag possible mixed history when an older restore is documented.
+- Include supporting background events in period reports. Disclose missing evidence and PDF limits. Validate selected browser visits and stage exports before making the report folder visible.
+- Explain activity coverage for the selected time. Show the latest import outcome on the first-review guide and check access before offering the optional reader.
+- Upgrade SQLite to schema 6. Older app versions cannot open an upgraded database. The standard installer and ZIP omit the optional Security Reader.
+
 ## 0.1.6 — Local test build · 26 November 2026
 
 - Preserve a case or reviewed period with a portable recovery key. Verify the package independently and restore it into a separate case.

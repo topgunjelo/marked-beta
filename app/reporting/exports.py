@@ -40,7 +40,7 @@ def write_csv(data: ReportData, path: Path, include_computer: bool = True) -> in
         for e in data.events:
             row = e.to_row()
             row["note"] = data.event_notes.get(e.event_uid, "")
-            if not include_computer:
+            if not include_computer or not data.include_event_computers:
                 row["computer"] = ""
             writer.writerow([_csv_safe(row.get(c)) for c in CSV_COLUMNS])
         for visit in data.browser_visits:
@@ -57,7 +57,7 @@ def write_json(data: ReportData, path: Path, include_computer: bool = True) -> N
         row["fields"] = e.fields
         row.pop("fields_json", None)
         row["note"] = data.event_notes.get(e.event_uid, "")
-        if not include_computer:
+        if not include_computer or not data.include_event_computers:
             row["computer"] = ""
         return row
 
@@ -79,6 +79,7 @@ def write_json(data: ReportData, path: Path, include_computer: bool = True) -> N
         "coverage_gaps": data.gaps,
         **({"browser_visits": data.browser_visits} if data.browser_visits else {}),
         "findings": [f.to_dict() for f in data.findings],
+        "missing_supporting_event_uids": data.missing_references(),
         "investigator_notes": data.notes,
         "events": [event_dict(e) for e in data.events],
         "limitations": LIMITATIONS,
@@ -92,6 +93,31 @@ def write_manifest(folder: Path, files: list[Path]) -> tuple[Path, str]:
     contents = ("\n".join(lines) + "\n").encode("utf-8")
     manifest.write_bytes(contents)
     return manifest, hashlib.sha256(contents).hexdigest()
+
+
+# Only the digest crosses this boundary. The pinned manifest already binds
+# every exported file name and hash, so the receipt needs no case metadata.
+_RECEIPT_HEADER = b"Marked report receipt v1\nSHA256SUMS.txt SHA-256 "
+
+
+def write_receipt(path: Path, manifest_digest: str) -> None:
+    """Retain the original fingerprint without re-hashing a possibly changed folder."""
+    if not re.fullmatch(r"[0-9a-f]{64}", manifest_digest):
+        raise ValueError("The saved fingerprint is invalid.")
+    with path.open("xb") as stream:
+        stream.write(_RECEIPT_HEADER + manifest_digest.encode("ascii") + b"\n")
+
+
+def verify_receipt(path: Path, folder: Path) -> list[str]:
+    """Check a moved report using only a separately retained receipt and the report files."""
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Choose a saved Marked receipt file.")
+    with path.open("rb") as stream:
+        contents = stream.read(len(_RECEIPT_HEADER) + 66)
+    match = re.fullmatch(re.escape(_RECEIPT_HEADER) + rb"([0-9a-f]{64})\n", contents)
+    if not match:
+        raise ValueError("This receipt is incomplete or invalid. Choose the original Marked receipt.")
+    return verify_manifest(folder / "SHA256SUMS.txt", saved_digest=match[1].decode("ascii"))
 
 
 def verify_manifest(manifest: Path, expected_names: Iterable[str] | None = None, *,

@@ -6,7 +6,7 @@ import ctypes
 import logging
 from datetime import timedelta
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QAction, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -38,6 +38,7 @@ from app.ui.screens.settings import SettingsScreen
 from app.ui.screens.timeline import TimelineScreen
 from app.ui.tasks import run_task
 from app.ui.theme import set_title_bar_dark
+from app.ui.view_lock import ViewLock
 
 log = logging.getLogger(__name__)
 
@@ -69,6 +70,7 @@ class MainWindow(QMainWindow):
     def __init__(self, ctx: AppContext):
         super().__init__()
         self._observer_on = False  # nativeEvent can fire before the observer is registered
+        self._session_registered = False
         self.ctx = ctx
         self.quitting = False
         self.setWindowTitle("Marked")
@@ -102,11 +104,11 @@ class MainWindow(QMainWindow):
         for screen in self.screens.values():
             self.pages.addWidget(screen)
         h.addWidget(self.pages, 1)
-        self.setCentralWidget(root)
         self.status = QStatusBar()
         self.status.setSizeGripEnabled(False)
         self.setStatusBar(self.status)
         self.status.setVisible(False)
+        self.view_lock = ViewLock(self, root)
         ctx.status_message.connect(self.flash)
 
         ctx.navigate.connect(self.go)
@@ -140,7 +142,8 @@ class MainWindow(QMainWindow):
         self._last_retention = None
         self._retention_running = False
         self._apply_retention()
-        self.go("overview")
+        # Startup owns the first show. go() also raises a hidden tray window.
+        self.sidebar.set_current("overview")
         self._monitor_state()
 
     # --- layout ---------------------------------------------------------------------------------
@@ -203,7 +206,7 @@ class MainWindow(QMainWindow):
             self._auto_collapsed = False
 
     def go(self, key: str) -> None:
-        if key not in self.screens:
+        if self.view_lock.locked or key not in self.screens:
             return
         self.pages.setCurrentWidget(self.screens[key])
         self.sidebar.set_current(key)
@@ -211,6 +214,8 @@ class MainWindow(QMainWindow):
             self.bring_to_front()
 
     def flash(self, message: str) -> None:
+        if self.view_lock.locked:
+            return
         self.status.setVisible(True)
         self.status.showMessage(message, 3500)
         QTimer.singleShot(3600, self.status, lambda: self.status.setVisible(bool(self.status.currentMessage())))
@@ -222,7 +227,9 @@ class MainWindow(QMainWindow):
     def _preference_changed(self, key: str) -> None:
         if key in ("show_recent_cases", "recent_case_ids"):
             self._refresh_recent()
-        elif key == "session_tracking":
+        elif key in ("session_tracking", "view_lock_enabled"):
+            if key == "view_lock_enabled":
+                self.view_lock.configure()
             self._apply_session_tracking()
             self._monitor_state()
             self.screens["overview"].refresh()
@@ -254,17 +261,24 @@ class MainWindow(QMainWindow):
     # --- monitoring -----------------------------------------------------------------------------
 
     def _apply_session_tracking(self) -> None:
-        if self.ctx.prefs.get("session_tracking"):
-            self._observer_on = session_observer.register(int(self.winId()))
+        tracking = self.ctx.prefs.get("session_tracking")
+        # Share WTS registration. Lock-only notifications must never create evidence or coverage.
+        if tracking or self.view_lock.enabled:
+            if not self._session_registered:
+                self._session_registered = session_observer.register(int(self.winId()))
+        elif self._session_registered:
+            session_observer.unregister(int(self.winId()))
+            self._session_registered = False
+        if tracking and not self._observer_on:
+            self._observer_on = self._session_registered
             if self._observer_on:
                 session_observer.start_coverage(self.ctx.repo)
             else:
                 now = utc_now()
                 self.ctx.repo.observe("observer", "registration", "unavailable", now, now,
                                       "Windows declined session notification registration.")
-        elif self._observer_on:
+        elif not tracking and self._observer_on:
             self._observer_on = False
-            session_observer.unregister(int(self.winId()))
             session_observer.extend_coverage(self.ctx.repo)
         self.ctx.observer_active = self._observer_on
         self.screens["settings"].render_sources()
@@ -389,13 +403,15 @@ class MainWindow(QMainWindow):
 
     def _notify_new_findings(self) -> None:
         """Tray notification for new review-level findings while monitoring. Never for informational ones."""
-        if self.ctx.monitor.state != RUNNING or not QSystemTrayIcon.isSystemTrayAvailable():
+        if self.view_lock.locked or self.ctx.monitor.state != RUNNING or not QSystemTrayIcon.isSystemTrayAvailable():
             return
         for f in self.review_findings_since(self._last_pass - timedelta(hours=1)):
             key = (f.rule_id, f.first_seen.isoformat())
             if key not in self._notified:
                 self._notified.add(key)
-                title = plain.finding_title(f) if self.ctx.simple else f.title
+                # Windows may keep an unlocked toast in notification history after Marked locks.
+                title = "Open Marked to review activity." if self.view_lock.enabled else (
+                    plain.finding_title(f) if self.ctx.simple else f.title)
                 self.tray.showMessage("Marked", title, QSystemTrayIcon.MessageIcon.Information, 8000)
 
     def review_findings_since(self, since):
@@ -425,6 +441,14 @@ class MainWindow(QMainWindow):
     def _update_tray(self) -> None:
         if not hasattr(self, "tray"):
             return
+        locked = self.view_lock.locked
+        for action in (self.tray_toggle, self.tray_investigate):
+            action.setEnabled(not locked)
+            action.setVisible(not locked)
+        if locked:
+            self.tray_status.setText("Marked is locked")
+            self.tray.setToolTip("Marked is locked")
+            return
         m = self.ctx.monitor
         label_text = {RUNNING: "Imports are on", PAUSED: "Imports are paused"}.get(m.state, "Imports are off")
         self.tray_status.setText(f"{label_text} · {self.ctx.observer_status}")
@@ -433,6 +457,8 @@ class MainWindow(QMainWindow):
         self.tray.setToolTip(f"Marked: {label_text.lower()} · {self.ctx.observer_status.lower()}")
 
     def bring_to_front(self) -> None:
+        if self.isHidden() or self.isMinimized():
+            self.view_lock.lock()
         self.showNormal()
         self.raise_()
         self.activateWindow()
@@ -454,26 +480,37 @@ class MainWindow(QMainWindow):
         super().showEvent(e)
         set_title_bar_dark(self, self.ctx.theme.tokens.name == "dark")
 
+    def changeEvent(self, e) -> None:
+        if e.type() == QEvent.Type.WindowStateChange and self.isMinimized() and hasattr(self, "view_lock"):
+            self.view_lock.lock()
+        super().changeEvent(e)
+
     def nativeEvent(self, event_type, message):
-        if self._observer_on and event_type == b"windows_generic_MSG":
+        if self._session_registered and event_type == b"windows_generic_MSG":
             msg = MSG.from_address(int(message))
             if msg.message == session_observer.WM_WTSSESSION_CHANGE:
-                try:
-                    session_observer.extend_coverage(self.ctx.repo)
-                    evt = session_observer.build_event(int(msg.wParam), int(msg.lParam),
-                                                       tracking_span=self.ctx.repo.tracking_span_id)
-                    if evt is not None:
-                        self.ctx.repo.insert_events([evt])
-                        self.ctx.data_changed.emit()
-                except Exception:  # noqa: BLE001 - never let observation break the window
-                    log.exception("Could not record a session notification")
+                self._session_change(int(msg.wParam), int(msg.lParam))
         return super().nativeEvent(event_type, message)
+
+    def _session_change(self, code: int, session_id: int) -> None:
+        if code in session_observer.WTS_EVENTS:
+            self.view_lock.lock()
+        if self._observer_on:
+            try:
+                session_observer.extend_coverage(self.ctx.repo)
+                evt = session_observer.build_event(code, session_id, tracking_span=self.ctx.repo.tracking_span_id)
+                if evt is not None:
+                    self.ctx.repo.insert_events([evt])
+                    self.ctx.data_changed.emit()
+            except Exception:  # noqa: BLE001 - never let observation break the window
+                log.exception("Could not record a session notification")
 
     def closeEvent(self, e) -> None:
         if not self.quitting and self.ctx.prefs.get("close_to_tray") and QSystemTrayIcon.isSystemTrayAvailable():
             e.ignore()
+            self.view_lock.lock()
             self.hide()
-            if not self.ctx.prefs.get("tray_notice_shown"):
+            if not self.view_lock.locked and not self.ctx.prefs.get("tray_notice_shown"):
                 self.ctx.prefs.set("tray_notice_shown", True)
                 state = "Monitoring continues" if self.ctx.monitor.state == RUNNING else "Monitoring is not running"
                 self.tray.showMessage("Marked is still running",
@@ -493,8 +530,11 @@ class MainWindow(QMainWindow):
         if getattr(self, "_shut", False):
             return
         self._shut = True
+        self.view_lock.stop()
         if self._observer_on:
             session_observer.extend_coverage(self.ctx.repo)
+        if self._session_registered:
             session_observer.unregister(int(self.winId()))
+            self._session_registered = False
         self.ctx.monitor.shutdown()
         self.tray.hide()

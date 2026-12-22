@@ -17,7 +17,7 @@ from app.forensics.parsers.event_xml import EventParseError, parse_event_xml
 from app.forensics.sources import EVIDENCE_SOURCES, OBSERVER, SOURCE_SPECS, SourceSpec
 from app.models.event import Event
 from app.models.source import SourceState, SourceStatus
-from app.storage.repository import Repository
+from app.storage.repository import EvidenceConflict, Repository
 from app.storage.search import prepare_index
 
 log = logging.getLogger(__name__)
@@ -190,6 +190,8 @@ class CollectionService:
         except Exception as exc:  # noqa: BLE001 - one broken source must not stop the others
             log.exception("Collector %s failed", spec.key)
             message = f"Activity collection from {spec.channel} was interrupted. Previously saved evidence is still available."
+            if isinstance(exc, EvidenceConflict):
+                message = str(exc)
             result.errors.append(message)
             observe("interrupted", message)
             if incremental:

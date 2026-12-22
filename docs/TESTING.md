@@ -1,5 +1,65 @@
 # Testing
 
+## 0.2.0 candidate checks
+
+The full pinned Windows run passed **326 tests in 407.61 seconds** with the native Qt Windows platform, including six read-only Windows integration checks. Python 3.14.7, PySide6 6.12.0, pytest 9.2.0, pytest-qt 4.5.0 and Ruff 0.17.6. Ruff passed for app, tests and scripts. The live checks exercise accessible sources and denial handling. They do not establish Security log access on every PC. The optional elevated reader was not installed. Focused offscreen suites ran separately.
+
+The synthetic returning-owner check starts from Overview, opens the latest compatible lock pair, inspects supporting events when present, and checks a denied device source. It switches between identically named cases with unsaved notes, writes PDF, JSON and CSV, verifies a separate receipt, then restores the case into a second database. It checks the notes, gap and hashes and verifies the restored rows stay out of local activity. The quiet variant covers a period without a finding. Both use the real Qt screens through case reopening and service calls for export and recovery.
+
+The focused tests also cover saved query menu actions, case-scoped periods, stale counts after editing dates, a denied unlock, disconnected or replaced backup media, a failed flush and an independent receipt from Cases. The no-tray fallback is separate from the Windows tray test. Offscreen runs simulate tray availability only for the positive notice path.
+
+From the project root, run the separate scale boundary check with `python -B -m scripts.validate_review_limit`. With 49,999 and 50,000 records, both slices included the first finding. At 50,001, the earliest slice included only the first finding and the latest slice included only the last one. The truncated flag and gap appeared only for the last size. This checks real SQLite reads and evaluation. The Qt Overview tests separately exercise display text at a lowered cap.
+
+### Scale run
+
+Windows 11 x64 build 26300, Intel64 Family 6 Model 140 Stepping 2, Python 3.14.7, Qt offscreen. One synthetic run of `scripts/perf_benchmark.py --events 100000` after changing case paging to sort narrow keys first. The database and WAL totaled 158 MB. Peak resident working set including synthetic inputs was 313.7 MiB.
+
+| Operation | Elapsed |
+|---|---:|
+| Insert in 5,000-row batches | 14.89 s |
+| First 300 timeline rows | 2.7 ms |
+| Search text / event ID | 270 / 215 ms |
+| Investigate last 24 hours | 94 ms |
+| Latest lock pair | 26 ms |
+| Link 50,000 case events | 673 ms |
+| Select case through first offscreen repaint | 1.315 s |
+| Read first page again | 1.030 s |
+| Prepare 50,000 records for report | 12.882 s |
+
+The first case selection includes layout work. The report time measures the read snapshot only. A physical display, cold-cache distribution, sustained monitoring and removable drive tests remain open. A large case can still pause the UI.
+
+### Visual checks
+
+Generated synthetic captures with `scripts/screenshots.py --demo --detail both --narrow` in separate folders with Qt scale factors 1 and 1.5. Reviewed contact sheets for 96 main-screen combinations including 880 and 1320 logical widths, plus Rules and Privacy. The narrow rail keeps Settings visible. Timeline filters wrap and the long row descriptions are shortened in cells with the inspector available. Short windows require scrolling on Reports and Settings. This checks overall layout. Physical DPI, native dialogs, assistive technology and user readability trials remain open.
+
+## 0.1.7 candidate checks
+
+The six read-only checks in `tests/integration/test_windows_eventlog.py` also passed in a separate run. The live end-to-end test uses an in-memory SQLite database with temporary tables in memory. It checks two import passes against the available sources. It does not request elevation or change Windows audit settings.
+
+To repeat the packaged migration, see [Check the packages without installing](BUILD_AND_RELEASE.md#check-the-packages-without-installing). The previous executable creates the schema 4 database. The harness seeds a synthetic event, bookmark, case, coverage gap, evidence note, case note and preferences. It checks migration to schema 6 and interrupted restart. A separate database receives a verified encrypted case copy on the same host. The rollback check opens a saved schema 4 snapshot in the old executable. It never asks the old executable to convert a newer database.
+
+**Final fixture run** · Windows 11 x64, Python 3.14.7, Qt 6.12.0. 275 tests passed in 453.55 seconds, including all six read-only Windows tests. Run the complete suite with `python -B -m pytest -q --tb=no --disable-warnings -p no:cacheprovider`. Ruff passed for `app tests scripts`. The [packaging record](BUILD_AND_RELEASE.md) identifies the tested portable ZIP and the uninstalled candidate setup file.
+
+Use the environment in [Build and release](BUILD_AND_RELEASE.md). Run native Windows Qt with `python -B -m pytest -q --tb=short -m "not windows"`. The marker excludes live Event Log tests. Tests point Marked at temporary databases. Avoid running the installer on a real evidence profile.
+
+- **Session and account boundaries.** Check one period with two distinct, consecutive locked sessions. Each must cite its own lock, unlock and activity. Repeat with overlaps, a restart, clock change, absent lock, absent unlock and missing session ID. Keep the source events visible and omit unsupported R004 findings. Split account cases use the same local name across domains and machines.
+- **Earlier restores.** Migrate synthetic schema 4 stores with and without a completed restore in the action history. The first warns for the historical period. Neither loses raw evidence. Check the schema 5 to 6 upgrade and repeat migration. Test a conflicting observation during one-time import and confirm the restored record survives with a partial receipt.
+- **Limits.** A separate temporary SQLite run used an audit-clear event at the start, 49,998 neutral synthetic rows with unique IDs and increasing times, one more neutral row, then a second clear at the end. At 49,999 and 50,000 both review paths included the first clear with no truncation. At 50,001 Investigate flagged truncation and kept the first clear. The Overview newest-row query and rules found the last clear. This checks slice selection, not the speed of the rendered screen.
+- **Reports.** Read the generated PDF via Qt PDF with the test cap set to one of two events. Verify the omitted count and companion filename for PDF alone and PDF with CSV. Point the destination at an existing file, simulate a full disk during CSV writing, compare the directory contents with the pre-export snapshot and retry. Physical media failure and Windows ACL tests remain open.
+- **Scale.** Set `QT_QPA_PLATFORM=offscreen` and `QT_SCALE_FACTOR=1.5` in a test process. Run `pytest -q tests/ui/test_release_workflows_ui.py -k "signin or narrow or recovery_preview or first_check or wheel"`. Seven tests passed. This simulates scaling and does not cover moving a window between physical monitors.
+
+## Post-beta recovery and report checks
+
+Run the following focused tests with a temporary database. The recovery dialog test substitutes the picker and owner response.
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/integration/test_preservation_release.py tests/integration/test_investigation_and_reports.py tests/ui/test_release_workflows_ui.py::test_recovery_preview_distinguishes_recollection_and_blocks_conflicts
+```
+
+The fixtures cover independent collection before and after restore, schema 5 migration, case-specific acquisition details, conflict refusal, a cited background launch, an unavailable record, Chrome visit rows, mismatched IDs, simulated write failure, checksum failure and retry. Real removable-media and installer tests remain separate. See the [build record](BUILD_AND_RELEASE.md) for release checks.
+
+## Standard commands
+
 ```powershell
 .\.venv\Scripts\python.exe -m pytest              # includes read-only live Windows tests
 .\.venv\Scripts\python.exe -m pytest -m "not windows"   # skip tests that read the real Event Log

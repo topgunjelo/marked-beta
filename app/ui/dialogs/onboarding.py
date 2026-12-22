@@ -148,9 +148,8 @@ class OnboardingDialog(QDialog):
                 security_denied = state == SourceState.ACCESS_DENIED
             limited |= not src.optional and state not in (SourceState.AVAILABLE, SourceState.EMPTY)
         if simple:
-            note = ("Marked can't see sign-in attempts on this PC yet. Without them, wrong passwords, locking and "
-                    "unlocking and programs started are missing. You can allow this in Settings; Marked also keeps track "
-                    "of locking and unlocking itself while it's open.") if security_denied else ("Some activity sources are unavailable. See Settings for details." if limited
+            note = ("Marked can't read Windows sign-in history right now. Check sign-in history in Settings to see "
+                    "your options. Marked can still track locks and unlocks while session tracking is active.") if security_denied else ("Some activity sources are unavailable. See Settings for details." if limited
                                              else "The main activity sources are readable.")
         else:
             note = ("The Windows Security log needs extra permission. Without it, failed sign-ins, lock and unlock and "

@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import re
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from app.core.timeutil import format_local, format_local_time
-from app.forensics.correlation.timeline import lock_intervals
+from app.forensics.correlation.timeline import review_locks
 from app.forensics.normalization.normalizer import HUMAN_LOGON_TYPES
 from app.forensics.sources import OBSERVER, SECURITY, SYSMON
 from app.forensics.sources import SECURITY_AUDITING as SEC
@@ -26,8 +27,29 @@ class RuleInfo:
     evaluate: Callable[[list[Event], dict], list[Finding]]
 
 
-def _user(account: str | None) -> str:
-    return (account or "").split("\\")[-1].lower()
+def _sign_ins(events: list[Event]) -> Iterator[tuple[str, Event]]:
+    """Resolve a missing target SID only when its qualified name is unambiguous on this PC."""
+    known: dict[str, set[str]] = defaultdict(set)
+    attempts = []
+    for event in events:
+        if event.provider != SEC or event.event_id not in (4624, 4625):
+            continue
+        name = (event.account or "").strip().casefold()
+        domain, _, user = name.rpartition("\\")
+        if domain in ("", "-", "unknown") or user in ("", "-", "unknown"):
+            name = ""
+        sid = event.fields.get("TargetUserSid", "").strip().upper()
+        if sid == "S-1-0-0" or not re.fullmatch(r"S-1-\d+(?:-\d+)+", sid):
+            sid = ""
+        if name and sid:
+            known[name].add(sid)
+        attempts.append((name, sid, event))
+
+    for name, sid, event in attempts:
+        if sid:
+            yield sid, event
+        elif name and len(known[name]) <= 1:
+            yield next(iter(known[name]), name), event
 
 
 def _logon_type(e: Event) -> int | None:
@@ -42,9 +64,9 @@ def _logon_type(e: Event) -> int | None:
 def repeated_failed_logons(events: list[Event], p: dict) -> list[Finding]:
     threshold, window = int(p["threshold"]), timedelta(minutes=int(p["window_minutes"]))
     by_account: dict[str, list[Event]] = defaultdict(list)
-    for e in events:
-        if e.provider == SEC and e.event_id == 4625:
-            by_account[_user(e.account)].append(e)
+    for key, e in _sign_ins(events):
+        if e.event_id == 4625:
+            by_account[key].append(e)
     findings = []
     for fails in by_account.values():
         i = 0
@@ -80,13 +102,10 @@ def success_after_failures(events: list[Event], p: dict) -> list[Finding]:
     min_failures, window = int(p["min_failures"]), timedelta(minutes=int(p["window_minutes"]))
     recent: dict[str, list[Event]] = defaultdict(list)
     findings = []
-    for e in events:
-        if e.provider != SEC:
-            continue
+    for key, e in _sign_ins(events):
         if e.event_id == 4625:
-            recent[_user(e.account)].append(e)
+            recent[key].append(e)
         elif e.event_id == 4624 and _logon_type(e) in HUMAN_LOGON_TYPES:
-            key = _user(e.account)
             prior = [f for f in recent.get(key, []) if e.timestamp - f.timestamp <= window]
             if len(prior) >= min_failures:
                 findings.append(Finding(
@@ -141,7 +160,7 @@ def _notable_while_locked(e: Event) -> bool:
 def locked_session_activity(events: list[Event], _p: dict) -> list[Finding]:
     findings = []
     times = [e.timestamp for e in events]  # events arrive sorted (see evaluate)
-    for iv in lock_intervals(events):
+    for iv in review_locks(events)[0]:
         lo = bisect_right(times, iv.start) if iv.start else 0
         hi = bisect_left(times, iv.end) if iv.end else len(events)
         inside = events[lo:hi]
@@ -307,14 +326,21 @@ RULE_BY_ID = {r.rule_id: r for r in RULES}
 def evaluate(events: list[Event], config: dict | None = None) -> list[Finding]:
     """Run every enabled rule over chronologically ordered events."""
     config = config or {}
-    events = sorted(events, key=lambda e: e.timestamp)
+    # Older stores can contain records restored from other machines. Never use
+    # one machine's lock, boot or sign-in as context for another machine.
+    by_computer: dict[tuple[str, str], list[Event]] = defaultdict(list)
+    for event in sorted(events, key=lambda e: e.timestamp):
+        host = event.computer.strip().casefold()
+        unknown = host in ("", "-", "unknown")
+        by_computer[host, event.event_uid if unknown else ""].append(event)
     findings: list[Finding] = []
     for rule in RULES:
         rc = config.get(rule.rule_id, {})
         if not rc.get("enabled", True):
             continue
         params = {**rule.params, **{k: v for k, v in rc.items() if k in rule.params}}
-        findings.extend(rule.evaluate(events, params))
+        for group in by_computer.values():
+            findings.extend(rule.evaluate(group, params))
     findings.sort(key=lambda f: (-f.severity.rank, f.first_seen))
     return findings
 

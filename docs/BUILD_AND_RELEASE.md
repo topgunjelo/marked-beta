@@ -14,9 +14,37 @@ or newer is required. 3.14.7 was used.
 Keep the project in a short path (for example `C:\src\marked`). Some native wheels (fontTools'
 compiled modules) fail to load from deeply nested paths with "The filename or extension is too long".
 
-## Build the 0.1.6 local candidate
+## 0.2.0 beta build
 
-Install Python 3.14 x64, Inno Setup 6, the Visual Studio C++ x64 build tools and the Windows SDK. In PowerShell, use an empty build directory and a separate environment.
+Windows 11 x64, built from the local working tree based on `48cb1ef` with Python 3.14.7 and PyInstaller 6.22.3. The executable and setup product versions matched 0.2.0. Setup is unsigned. The optional privileged reader is absent. Installer preflight checks do not cover the full setup lifecycle.
+
+| Artifact | Bytes | SHA-256 |
+|---|---:|---|
+| marked-0.2.0-setup.exe | 39,656,216 | `ec4d79ea3de15fbda9e918adf3ce5ead6ee6820d43c1328d3a6f45fa563ceebe` |
+| marked-0.2.0-portable-win64.zip | 55,365,840 | `4963b63c75b123eb46029a941995739ad8f5c1f8d355f4b1e409ba3b552c6e07` |
+| dependencies.txt | 586 | `7106597d04066d79c700548941f7750b50e778a96f41a981134e65ec535c9ded` |
+| native-components.csv | 10,542 | `7402b803f1312d7097f7a580e94e16ebde2717c5e02f9abaedd2b7d22ff237b6` |
+
+All four hashes, ZIP CRC, the bundled fonts, selected license notices, 92 native inventory entries and 82 packaged Python modules matched the local inputs. The extracted executable reached its main window with an isolated empty schema 6 database. The 0.1.6 and 0.2.0 installers passed checksum and version preflight only. The portable upgrade harness passed migration from schema 4, interrupted restart, recovery into another database and opening the original snapshot with 0.1.6. Both profiles were on the same machine.
+
+**For a local trial**, use a disposable Windows 11 account with no existing Marked installation or profile. Extract the portable ZIP into a short folder. Open `marked.exe` and confirm **Settings → About → 0.2.0**. A second launch can focus an existing instance. Quit older versions through their tray menu first. A migrated profile cannot be reopened by 0.1.6. Preserve a separate copy before considering an upgrade.
+
+## Archived 0.1.7 local checks
+
+Local Windows 11 x64 artifacts from the working tree based on `48cb1ef`. The installer reports product version 0.1.7 and is unsigned. The archive passed its CRC check. All four files matched the generated manifest. The extracted app matched all 92 native inventory hashes, the bundled typefaces and the compiled code of 75 Python modules. An offscreen launch with an isolated user and data directory reached the main window with an empty schema 6 database. No installer was run.
+
+| Candidate | Bytes | SHA-256 |
+|---|---:|---|
+| `marked-0.1.7-setup.exe` | 39,580,588 | `ffc96c9e4abe916c88df0667e7afa4dc8517429076c143f4ff08993cf3ed66c2` |
+| `marked-0.1.7-portable-win64.zip` | 55,295,048 | `1766cb122c123d1fc92e85c3a6777eb5c48f8360f9d455fa88edf1a22009f24c` |
+
+These digests identify this local candidate only. Check any later rebuild against its own manifest.
+
+The published 0.1.6 portable app opened the test profile at schema 4. The exact ZIP above opened it twice at schema 6. Evidence, case notes, linked notes, coverage gaps, bookmarks and preferences survived. Restoring the verified recovery package to a second database kept the restored event out of local activity. The beta reopened a separate pre-upgrade snapshot. This test used a single Windows machine. Both installer files passed version and checksum preflight. Setup, removal and reinstall still need a disposable account.
+
+## Build from source
+
+Install Python 3.14 x64 and Inno Setup 6. In PowerShell, use an empty build directory and a separate environment.
 
 ```powershell
 py -3.14 -m venv C:\build\marked-env
@@ -24,14 +52,31 @@ $python = 'C:\build\marked-env\Scripts\python.exe'
 & $python -m pip install -r packaging\windows-build.lock
 & $python -m pip install --no-build-isolation --no-deps -e .
 & $python -m pip check
-.\scripts\build_release.ps1 -Python $python -Out C:\build\marked-0.1.6
+.\scripts\build_release.ps1 -Python $python -Out C:\build\marked-0.2.0
 ```
 
-The script checks the application's installed package version and compiled Windows product version. The output includes the per-user installer, portable ZIP, separately installable Security Reader, dependency inventory, native component hashes and a SHA-256 manifest. The native reader requires administrator installation. It is optional for ordinary Marked use.
+The script checks the installed package and compiled Windows product versions. It creates the per-user installer, portable ZIP, dependency inventory, native component hashes and a SHA-256 manifest. It does not sign or upload anything.
+
+The packager uses the license texts supplied by the Python installation and pinned wheels. Qt license texts are vendored from [Qt Base 6.12.0](https://github.com/qt/qtbase/tree/v6.12.0/LICENSES) for offline builds. The app uses Qt Widgets and ReportLab. Its package excludes the unused [Qt Virtual Keyboard](https://doc.qt.io/qt-6/qtvirtualkeyboard-index.html#licenses-and-attributions) and PDF image plugins. When updating Qt, inspect the native inventory again and test the packaged app. Before distributing, review third-party attributions and provision corresponding library sources for the exact build using the [Qt distribution guidance](https://www.qt.io/development/open-source-lgpl-obligations). Including the license texts alone does not complete this review.
+
+The separate Security Reader installer is excluded by default. Use `-IncludeSecurityReader` only for a controlled qualification build with the Visual Studio C++ x64 build tools and Windows SDK. Hold distribution until the privileged-reader checks in the handoff pass.
+
+The current harness checks the 0.1.6 to 0.2.0 executable upgrade. Testing a binary downgrade does not undo database migration. Both the installed and portable builds open the same profile by default. An upgraded schema 6 store cannot be opened by 0.1.6.
 
 For a rollback trial, take a disposable VM checkpoint before upgrading the application and database. Reverting the entire checkpoint returns both to their original versions. An older executable may deliberately reject a newer database schema. Keep an independent encrypted recovery copy before testing changes to an existing installation. Signing and publishing require the owner's release approval.
 
-To exercise the exact installer pair on a fresh disposable account, run the following with trusted SHA-256 digests. This installs and removes the product in that account. The harness refuses to use an existing Marked profile or installation. It checks program versions and survival of a fixture file. Verify database migration, owner verification and cross-account import as separate checks.
+### Check the packages without installing
+
+Set the variables below to the two setup file paths, their trusted digests, the two portable archive paths and the candidate ZIP digest. The first command verifies SHA-256 and Windows product versions without launching setup. The second launches both portable apps offscreen using temporary synthetic profiles. It checks the published 0.1.6 archive against its pinned digest and runs the candidate twice to exercise recovery after an interrupted process. Run from the repository root.
+
+```powershell
+.\scripts\validate_installer.ps1 -VerifyOnly -PreviousInstaller $oldSetup -PreviousSHA256 $oldHash -CandidateInstaller $newSetup -CandidateSHA256 $newHash
+& $python -B -m scripts.validate_portable_upgrade $oldZip $newZip $newZipHash
+```
+
+### Check installation on a disposable account
+
+This separate command installs and removes the product. The harness refuses to use an existing Marked profile or installation. It checks installed executable and registered versions, survival of a fixture file, a binary rollback and reinstall after uninstall. Test owner approval and cross-account import separately.
 
 ```powershell
 .\scripts\validate_installer.ps1 -DisposableAccount -PreviousInstaller $oldSetup -PreviousSHA256 $oldHash -CandidateInstaller $newSetup -CandidateSHA256 $newHash

@@ -2,8 +2,8 @@
 
 Builds clearly labelled fixture records (computer FIXTURE-PC, account FIXTURE\\alex) around the current
 time so screenshots show realistic screens without exposing anything about the machine that renders them.
-Story: the laptop is locked and left at a library desk; while it is locked there are failed sign-ins,
-a successful sign-in, a USB drive and a program started from Downloads.
+Story: three failed sign-ins and device configuration between a lock and unlock.
+No process evidence is available for this interval.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from app.core.timeutil import utc_now
 from app.forensics.collectors.usb_registry import RecognisedDevice
 from app.models.source import SourceState, SourceStatus
 from app.storage.repository import Repository
-from tests.fixtures import BASE, SEC, failed, lock, logon, make, process, service
+from tests.fixtures import BASE, failed, lock, logon, make, process, service
 
 DEMO_DEVICES = [
     RecognisedDevice(r"USBSTOR\Disk&Ven_SanDisk&Prod_Ultra&Rev_1.00\4C530001", "SanDisk Ultra USB Device", False),
@@ -30,8 +30,11 @@ def _m(when: datetime) -> float:
 def seed(repo: Repository, now: datetime | None = None) -> tuple[datetime, datetime]:
     """Insert the demo records. Returns the (start, end) of the 'left unattended' period."""
     now = now or utc_now()
-    day = now - timedelta(hours=30)
-    start = now - timedelta(hours=7)
+    # Yesterday's local afternoon, even when the demo runs before lunch.
+    date = now.astimezone().date() - timedelta(days=1)
+    start = datetime(date.year, date.month, date.day, 14, 14).astimezone()
+    end = start + timedelta(minutes=138)
+    day = start - timedelta(hours=24)
     events = []
 
     # a normal morning: boot, sign-in, some program starts, background service sign-ins
@@ -43,7 +46,7 @@ def seed(repo: Repository, now: datetime | None = None) -> tuple[datetime, datet
     for i, exe in enumerate((r"C:\Program Files\Mozilla Firefox\firefox.exe", r"C:\Windows\System32\notepad.exe",
                              r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE")):
         events.append(process(_m(day + timedelta(minutes=5 + i * 37)), exe))
-    for h in range(0, 30, 3):
+    for h in range(0, 24, 3):
         events.append(logon(_m(day + timedelta(hours=h, minutes=7)), user="SYSTEM", logon_type=5))
     events.append(service(_m(day + timedelta(hours=4)), "Contoso Update Service"))
 
@@ -55,19 +58,13 @@ def seed(repo: Repository, now: datetime | None = None) -> tuple[datetime, datet
 
     # the afternoon at the library
     events.append(lock(_m(start)))
-    for i in range(6):
-        events.append(failed(_m(start + timedelta(minutes=34, seconds=i * 25))))
-    events.append(make(SEC, 4624, _m(start + timedelta(minutes=37)),
-                       {"TargetUserName": "alex", "TargetDomainName": "FIXTURE", "LogonType": 2, "IpAddress": "-",
-                        "ProcessName": r"C:\Windows\System32\svchost.exe", "ProcessId": "0x2bc"}))
-    events.append(make("Microsoft-Windows-Kernel-PnP", 400, _m(start + timedelta(minutes=41)),
+    for second in (0, 20, 40):
+        events.append(failed(_m(start + timedelta(minutes=27, seconds=second))))
+    events.append(make("Microsoft-Windows-Kernel-PnP", 400, _m(start + timedelta(minutes=58)),
                        {"DeviceInstanceId": DEMO_DEVICES[0].instance_id}))
-    events.append(make("Microsoft-Windows-Kernel-PnP", 410, _m(start + timedelta(minutes=41, seconds=2)),
-                       {"DeviceInstanceId": DEMO_DEVICES[0].instance_id}))
-    events.append(make("Microsoft-Windows-Partition", 1006, _m(start + timedelta(minutes=41, seconds=3)),
-                       {"BusType": "7", "Manufacturer": "SanDisk", "Model": "Ultra", "Capacity": "32017047552"}))
-    events.append(process(_m(start + timedelta(minutes=44)), r"C:\Users\alex\Downloads\photo_viewer_setup.exe"))
-    events.append(lock(_m(start + timedelta(minutes=121)), locked=False))
+    events.append(lock(_m(end), locked=False))
+    repo.observe("security", "security.process", "unavailable", start, end,
+                 "Process records were unavailable for this check.")
     repo.insert_events(events)
 
     oldest = now - timedelta(days=45)
@@ -85,4 +82,4 @@ def seed(repo: Repository, now: datetime | None = None) -> tuple[datetime, datet
                                              None if state != SourceState.AVAILABLE else oldest))
     for key in ("security.auth", "system.kernel"):
         repo.set_collector_state(key, 1000, now)
-    return start - timedelta(minutes=10), start + timedelta(minutes=130)
+    return start, end

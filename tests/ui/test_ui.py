@@ -300,10 +300,29 @@ def test_invalid_period_shows_message_instead_of_running(window):
     assert not inv.running and "must be after" in inv.status.text()
 
 
-def test_close_to_tray_keeps_running_with_notice(window, qtbot):
+def test_close_to_tray_keeps_running_with_notice(window, qtbot, monkeypatch):
+    from PySide6.QtWidgets import QApplication, QSystemTrayIcon
+
+    if QApplication.platformName() == "offscreen":
+        monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: True)
     window.ctx.prefs.set("close_to_tray", True)
     window.close()
     assert not window.isVisible()
     assert window.ctx.prefs.get("tray_notice_shown") is True
     window.bring_to_front()
     assert window.isVisible()
+
+
+def test_close_without_tray_exits(window, monkeypatch):
+    from PySide6.QtGui import QCloseEvent
+    from PySide6.QtWidgets import QApplication, QSystemTrayIcon
+
+    window.ctx.prefs.set("close_to_tray", True)
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: False)
+    actions = []
+    monkeypatch.setattr(window, "_shutdown", lambda: actions.append("shutdown"))
+    monkeypatch.setattr(QApplication.instance(), "quit", lambda: actions.append("quit"))
+    event = QCloseEvent()
+    window.closeEvent(event)
+    assert event.isAccepted() and actions == ["shutdown", "quit"]
+    assert not window.ctx.prefs.get("tray_notice_shown")

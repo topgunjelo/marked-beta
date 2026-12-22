@@ -81,8 +81,8 @@ SOURCE_STATE = {
 }
 
 SOURCE_HELP = {
-    "security": "If Windows denies access, try “Check once with administrator rights…” in Settings. "
-                "An administrator may also be able to give your account access through the Event Log Readers group.",
+    "security": "Use “Check sign-in history…” to test access. The optional Security Reader is separate from this beta. "
+                "Ask your PC administrator about read access if needed.",
     "sysmon": "Sysmon is an optional free tool from Microsoft. Marked works without it and never installs it.",
 }
 
@@ -628,15 +628,21 @@ _REWRITES: list[tuple[str, str]] = [
      r"This period has more than \1 events, so Marked only looked at the first \2. Choose a shorter period to see everything."),
     (r"^Marked cannot confirm when its session tracking was active during this period\.$",
      "Marked has no saved tracking times to show when it could see locks and unlocks."),
-    (r"^Lock and unlock records have different session details\..*$",
-     "These locks and unlocks came from different sessions. Marked can't tell how long the whole computer was locked."),
+    (r"^Lock and unlock records have different session details.*$",
+     "Some locks and unlocks could not be reliably paired. Marked left those times out."),
     (r"^[Mm]arked was not running during this period, so it has no lock or unlock notifications of its own for it\.$",
      "Marked has no saved tracking times for this period."),
     (r"^[Mm]arked was running for only (.+?) of the period; its own lock/unlock observations cover only that time\.$",
      r"Marked was only open for \1 of this period, so its own lock tracking covers just that time."),
     (r"^The (.+?) only retains records from (.+?)\. Earlier activity in this period cannot be reviewed from it\.$", "__retains__"),
+    (r"^The Windows Security log could not be read just now\. Previously saved events.*$",
+     "Saved Windows activity is included. Marked can't check for new entries right now. See Settings for access details."),
     (r"^The Windows Security log could not be read just now\..*$",
-     "Marked can't see sign-in attempts on this PC yet. You can allow this in Settings."),
+     "Marked couldn't check sign-in history. See Settings for access details."),
+    (r"^No sign-in attempts were found in the selected period\..*$",
+     "No sign-in attempts appear here. Marked can't tell whether Windows recorded every attempt."),
+    (r"^No program starts were found in the selected period\..*$",
+     "No program starts appear here. Marked can't tell whether Windows was saving them."),
     (r"^The (.+?) could not be read just now\..*$", "__unreadable__"),
     (r"^No workstation lock records exist in the Security log.*$",
      "Windows may not be recording locks and unlocks. Marked's session tracking fills in while it's open."),
@@ -720,8 +726,8 @@ def plain_text(sentence: str) -> str:
 
 def plain_note(note: str, state: str) -> str:
     """A coverage note for one source. Permission problems are explained in human terms."""
-    if state == "access_denied" and "earlier collection" not in note:
-        return "Needs your permission. You can allow this in Settings."
+    if state == "access_denied" and "earlier collection" not in note and "Previously saved" not in note:
+        return "Access is unavailable. Check the source details in Settings."
     if state == "error":
         return "Marked couldn't read this just now. It will try again next time."
     if state == "not_installed":
