@@ -390,17 +390,24 @@ def test_every_button_is_outlined_or_primary_with_cursor_focus_and_name(window, 
 def test_narrow_timeline_moves_filters_to_their_own_line(window, qtbot):
     tl = _timeline(window, qtbot)
     window.resize(880, 640)
-    tl.category.setCurrentIndex(tl.category.count() - 1)  # a long choice; the short defaults share the search line
-    qtbot.wait(50)
-    assert tl.filters_below.indexOf(tl.filters) >= 0
-    for combo in (tl.period, tl.category, tl.severity, tl.source):
-        assert combo.width() >= combo.sizeHint().width() - 1  # nothing elided at the narrowest size
-    assert tl.table.isColumnHidden(1) and tl.table.isColumnHidden(4)
+    # The last option can fit beside search on native Windows. Exercise the widest actual labels.
+    for combo in (tl.category, tl.source):
+        metrics = combo.fontMetrics()
+        widest = max(range(combo.count()), key=lambda i: metrics.horizontalAdvance(combo.itemText(i)))
+        combo.setCurrentIndex(widest)
+
+    def narrow_layout():
+        # Moving the layout precedes the queued Qt resize of the controls inside it.
+        assert tl.filters_below.indexOf(tl.filters) >= 0
+        for field in (tl.period, tl.category, tl.severity, tl.source):
+            assert field.width() >= field.sizeHint().width() - 1
+        assert tl.table.isColumnHidden(1) and tl.table.isColumnHidden(4)
+
+    qtbot.waitUntil(narrow_layout)
     # Exercise a wide layout even on monitors that cannot fit a 1600-DIP top-level window.
     tl.setMinimumWidth(1360)
     window.resize(1600, 900)
-    qtbot.wait(50)
-    assert tl.bar.indexOf(tl.filters) >= 0
+    qtbot.waitUntil(lambda: tl.bar.indexOf(tl.filters) >= 0)
 
 
 def test_switch_with_active_alias_keeps_result_and_report_form_wording(window, qtbot):

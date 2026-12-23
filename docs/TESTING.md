@@ -8,6 +8,12 @@
 - Keep rejected Quit attempts separate by account and hour. Pair interruptions only with the next matching lifecycle event. A refusal cannot prove collection continued.
 - Reject local installation metadata in the payload and ZIP. Separately check for account names, absolute build paths and unexpected files.
 
+### Independent candidate checks
+
+The fresh Windows Qt run on a hidden desktop passed 715 tests with one layout assertion failure and seven live Windows checks excluded. The failing test assumed the final category was long enough to force a wrap. All 13 categories were measured at 880 pixels. On native Windows, the last category left 237 pixels for search, above the 210 pixel threshold. Longer labels did wrap. The new test uses the widest category and source and waits for the actual child sizes, retaining the fit and wide-window assertions. It passed individually on native and offscreen Qt, each at scale 1 and 1.5. No runtime change was required. There was no second full native run.
+
+The focused offscreen pass covered 229 tests. The package trial exercised both ordinary and duplicate tray launches. The isolated installer trial passed with both history answers. Portable upgrade, saved notes, evidence, rollback and recovery into another database passed from both 0.1.6 and 0.2.0. Checks of the two real installer digests and versions did not execute them. A real reboot with startup enabled, production setup and removal on an independent account, and recovery on another computer remain unverified.
+
 ## 0.3.0 development checks
 
 24 December 2026, Windows 11 build 26300, Python 3.14.7, PySide6 6.12.0, offscreen Qt, synthetic profiles. **709 passed, 0 failed**, run as four parts at the same time. The seven live Windows checks were left out. Ruff passed for app, tests and scripts.
