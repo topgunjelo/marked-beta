@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from html import escape
 from pathlib import Path
 
 from reportlab.lib import colors
@@ -12,7 +11,9 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfgen.canvas import Canvas
 from reportlab.platypus import (
+    Image,
     KeepTogether,
     LongTable,
     PageBreak,
@@ -24,15 +25,16 @@ from reportlab.platypus import (
 )
 
 from app.core.paths import resource_dir
-from app.core.timeutil import format_local
-from app.reporting.model import LIMITATIONS, ReportData
+from app.core.timeutil import format_local, utc_offset
+from app.reporting.model import LIMITATIONS, MAX_TIMELINE_ROWS, ReportData
+from app.reporting.pdf_text import markup
+from app.reporting.privacy import leave_out_computers
 
 INK = colors.HexColor("#1D1D1F")
 MUTED = colors.HexColor("#6E6E73")
 RULE = colors.HexColor("#D2D2D7")
 TINT = colors.HexColor("#F5F5F7")
 
-MAX_TIMELINE_ROWS = 1500
 _fonts_ready = False
 
 
@@ -52,42 +54,59 @@ def _register_fonts() -> tuple[str, str, str, str]:
 
 
 def build_pdf(data: ReportData, path: Path, checksums: dict[str, str] | None = None) -> None:
+    if not data.include_event_computers:
+        data = leave_out_computers(data)
     sans, medium, semibold, mono = _register_fonts()
     s = {
-        "wordmark": ParagraphStyle("wordmark", fontName=medium, fontSize=20, leading=22, textColor=INK),
         "title": ParagraphStyle("title", fontName=semibold, fontSize=17, leading=22, textColor=INK, spaceBefore=18),
         "meta": ParagraphStyle("meta", fontName=sans, fontSize=8.5, leading=12, textColor=MUTED),
-        "h2": ParagraphStyle("h2", fontName=semibold, fontSize=11.5, leading=15, textColor=INK, spaceBefore=16, spaceAfter=6),
+        "h2": ParagraphStyle("h2", fontName=semibold, fontSize=11.5, leading=15, textColor=INK, spaceBefore=16, spaceAfter=6,
+                             keepWithNext=1),
         "body": ParagraphStyle("body", fontName=sans, fontSize=9.5, leading=14, textColor=INK, alignment=TA_LEFT),
         "small": ParagraphStyle("small", fontName=sans, fontSize=8, leading=11, textColor=INK),
         "smallmuted": ParagraphStyle("smallmuted", fontName=sans, fontSize=8, leading=11, textColor=MUTED),
         "mono": ParagraphStyle("mono", fontName=mono, fontSize=7.5, leading=10, textColor=INK),
         "monomuted": ParagraphStyle("monomuted", fontName=mono, fontSize=7, leading=9.5, textColor=MUTED),
+        "source": ParagraphStyle("source", fontName=sans, fontSize=7, leading=9.5, textColor=MUTED),
+        "hash": ParagraphStyle("hash", fontName=mono, fontSize=6.4, leading=9, textColor=MUTED),
         "th": ParagraphStyle("th", fontName=medium, fontSize=7.5, leading=10, textColor=MUTED),
     }
 
     def p(text: str, style: str = "body") -> Paragraph:
-        # keep deliberate runs of spaces (reportlab collapses whitespace like HTML)
-        return Paragraph(escape(text or "").replace("  ", "&nbsp; ").replace("\n", "<br/>"), s[style])
+        return Paragraph(markup(text, s[style].fontName), s[style])
 
     def when(dt) -> str:
-        return format_local(dt) if dt else "not set"
+        return f"{format_local(dt)} {utc_offset(dt)}" if dt else "not set"
+
+    def span(first, last) -> str:
+        if first == last:
+            return when(first)
+        start = format_local(first) if utc_offset(first) == utc_offset(last) else when(first)
+        return f"{start} to {when(last)}"
 
     story: list = [
-        p("marked", "wordmark"),
+        # the approved artwork, never redrawn or recoloured
+        Image(str(resource_dir() / "branding" / "wordmark-black.png"), width=34 * mm, height=34 * mm * 498 / 2208,
+              mask="auto", hAlign="LEFT"),
         p(data.title, "title"),
         Spacer(1, 4),
     ]
     meta = [
         ("Report", data.report_id),
         ("Generated", when(data.generated_at)),
-        ("Period", f"{when(data.start)}  to  {when(data.end)}" if data.start else "Case evidence (no fixed period)"),
+        ("Period", span(data.start, data.end) if data.start and data.end else "Case evidence (no fixed period)"),
     ]
     if data.case_id:
         meta.append(("Case", data.case_id))
     if data.computer:
         meta.append(("Computer", data.computer))
+    elif data.computers_left_out:
+        meta.append(("Computer", "Name left out. [computer] stands in its place."))
     meta.append(("Produced by", data.app_version))
+    moments = [data.generated_at, data.start, data.end, *(e.timestamp for e in data.events)]
+    offsets = sorted({utc_offset(t) for t in moments if t}, key=lambda o: float(o[3:].replace(":", ".")))
+    meta.append(("Times", f"Local time of the computer that made this report, {' and '.join(offsets)}. "
+                          "Clock changes are applied to each time. CSV and JSON exports also carry UTC."))
     meta_table = Table([[p(k, "smallmuted"), p(v, "mono")] for k, v in meta], colWidths=[28 * mm, None], hAlign="LEFT")
     meta_table.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
                                     ("BOTTOMPADDING", (0, 0), (-1, -1), 2), ("TOPPADDING", (0, 0), (-1, -1), 2)]))
@@ -117,19 +136,20 @@ def build_pdf(data: ReportData, path: Path, checksums: dict[str, str] | None = N
     for gap in data.gaps:
         story += [Spacer(1, 3), p("— " + gap, "smallmuted")]
 
-    story.append(p("Findings", "h2"))
+    lead = [p("Findings", "h2")]  # printed together with the first finding, never alone at the foot of a page
     missing = set(data.missing_references())
     if missing:
         message = f"Missing supporting records: {len(missing):,}."
         if "report.json" in (checksums or {}):
             message += " See the JSON report for the list of missing IDs."
-        story.append(p(message, "smallmuted"))
+        lead.append(p(message, "smallmuted"))
     if not data.findings:
-        story.append(p("No rule produced a finding for this evidence. This is not proof that nothing happened."))
+        story += [*lead, p("No rule produced a finding for this evidence. This is not proof that nothing happened.")]
     for f in data.findings:
         block = [
+            *lead,
             p(f"{f.title}", "body"),
-            p(f"{f.rule_id}  {f.rule_name}     {f.severity.label}     {when(f.first_seen)} to {when(f.last_seen)}", "monomuted"),
+            p(f"{f.rule_id}  {f.rule_name}     {f.severity.label}     {span(f.first_seen, f.last_seen)}", "monomuted"),
             Spacer(1, 2), p(f.explanation, "small"),
         ]
         if f.limitations:
@@ -141,6 +161,7 @@ def build_pdf(data: ReportData, path: Path, checksums: dict[str, str] | None = N
                        + (f" and {len(f.event_uids) - 24} more" if len(f.event_uids) > 24 else ""), "monomuted"))
         block.append(Spacer(1, 8))
         story.append(KeepTogether(block))
+        lead = []
 
     story.append(p("Investigator notes", "h2"))
     story.append(p(data.notes.strip() if data.notes.strip() else "No notes were written for this report."))
@@ -159,19 +180,20 @@ def build_pdf(data: ReportData, path: Path, checksums: dict[str, str] | None = N
     rows = [[p("Local time", "th"), p("Category", "th"), p("Description", "th"), p("Source / ID", "th")]]
     for e in shown:
         desc = e.description + (f"\nNote: {data.event_notes[e.event_uid]}" if data.event_notes.get(e.event_uid) else "")
-        rows.append([p(format_local(e.timestamp), "mono"), p(e.category.label, "small"), p(desc, "small"),
-                     p(f"{e.provider}\n{e.event_id}  #{e.record_id if e.record_id is not None else '—'}", "monomuted")])
+        rows.append([p(f"{format_local(e.timestamp)}\n{utc_offset(e.timestamp)}", "mono"), p(e.category.label, "small"), p(desc, "small"),
+                     [p(e.provider, "source"),
+                      p(f"{e.event_id}  #{e.record_id if e.record_id is not None else '—'}", "monomuted")]])
     if len(rows) == 1:
         rows.append([p("—", "mono"), p("", "small"), p("No records in scope.", "small"), p("", "small")])
-    story.append(_table(rows, [34 * mm, 24 * mm, None, 44 * mm], long=True))
+    story.append(_table(rows, [37 * mm, 23 * mm, None, 49 * mm], long=True))
 
     story.append(p("Technical evidence details", "h2"))
     story.append(p("Each retained record is identified by Marked's event UID and the SHA-256 of the original event data "
                    "as it was read from Windows.", "smallmuted"))
     rows = [[p("Event UID", "th"), p("Channel", "th"), p("SHA-256 of retained record", "th")]]
     for e in shown:
-        rows.append([p(e.event_uid, "monomuted"), p(e.channel, "monomuted"), p(e.raw_event_hash, "monomuted")])
-    story.append(_table(rows, [42 * mm, 44 * mm, None], long=True))
+        rows.append([p(e.event_uid, "hash"), p(e.channel, "source"), p(e.raw_event_hash, "hash")])
+    story.append(_table(rows, [47 * mm, None, 92 * mm], long=True))
 
     story.append(p("Collection and interpretation limits", "h2"))
     for item in LIMITATIONS:
@@ -183,18 +205,31 @@ def build_pdf(data: ReportData, path: Path, checksums: dict[str, str] | None = N
         story.append(_table(rows, [30 * mm, None]))
         story.append(p("This PDF's own checksum is in SHA256SUMS.txt next to it.", "smallmuted"))
 
-    def footer(canvas, doc):
-        canvas.saveState()
-        canvas.setFont(sans, 7.5)
-        canvas.setFillColor(MUTED)
-        canvas.drawString(18 * mm, 10 * mm, f"Marked    {data.report_id}")
-        canvas.drawRightString(A4[0] - 18 * mm, 10 * mm, f"Page {doc.page}")
-        canvas.restoreState()
+    class Numbered(Canvas):
+        """Every page says how many there are, so a missing page is noticed."""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._pages: list[dict] = []
+
+        def showPage(self) -> None:  # noqa: N802 - reportlab's name
+            self._pages.append(dict(self.__dict__))
+            self._startPage()
+
+        def save(self) -> None:
+            for number, page in enumerate(self._pages, 1):
+                self.__dict__.update(page)
+                self.setFont(sans, 7.5)
+                self.setFillColor(MUTED)
+                self.drawString(18 * mm, 10 * mm, f"Marked    {data.report_id}")
+                self.drawRightString(A4[0] - 18 * mm, 10 * mm, f"Page {number} of {len(self._pages)}")
+                super().showPage()
+            super().save()
 
     doc = SimpleDocTemplate(str(path), pagesize=A4, leftMargin=18 * mm, rightMargin=18 * mm, topMargin=18 * mm,
                             bottomMargin=18 * mm, title=f"Marked — {data.title}", author="Marked",
                             subject=f"Report {data.report_id}")
-    doc.build(story, onFirstPage=footer, onLaterPages=footer)
+    doc.build(story, canvasmaker=Numbered)
 
 
 def _state_label(state: str) -> str:
@@ -204,7 +239,8 @@ def _state_label(state: str) -> str:
 
 def _table(rows, widths, long: bool = False):
     cls = LongTable if long else Table
-    t = cls(rows, colWidths=widths, repeatRows=1, hAlign="LEFT")
+    # splitInRow: a note longer than a page continues on the next one instead of failing the whole export
+    t = cls(rows, colWidths=widths, repeatRows=1, splitInRow=1, hAlign="LEFT")
     t.setStyle(TableStyle([
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
         ("LINEBELOW", (0, 0), (-1, 0), 0.6, INK),

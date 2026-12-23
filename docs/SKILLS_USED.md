@@ -29,7 +29,7 @@ skills. `animate` was read in the 0.1.2 pass below; review-animations and improv
 
 ## 0.1.3 interface review
 
-The review used the installed frontend-design writing guidance for plain action labels and evidence limitations, ui-ux-pro-max's focus-state guidance for visible keyboard focus, and emil-design-eng's feedback guidance for the outlined buttons. Both detail levels use the same Qt widgets, fonts and theme tokens. The before/after Settings captures are in `docs/screenshots/changes/`.
+The review used the installed frontend-design writing guidance for plain action labels and evidence limitations, ui-ux-pro-max's focus-state guidance for visible keyboard focus, and emil-design-eng's feedback guidance for the outlined buttons. Both detail levels use the same Qt widgets, fonts and theme tokens.
 
 
 ## 0.1.4 evidence workspace

@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import base64
 import csv
 import hashlib
 import json
 import re
+import zlib
 from collections.abc import Iterable
 from pathlib import Path
 
 from app.core.timeutil import to_utc_iso
 from app.reporting.model import LIMITATIONS, ReportData
+from app.reporting.privacy import leave_out_computers
 
 CSV_COLUMNS = [
     "event_uid", "timestamp_utc", "timestamp_local", "category", "severity", "description", "source", "channel",
@@ -33,15 +36,18 @@ def _csv_safe(value) -> str:
     return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
 
 
+def _for_sharing(data: ReportData, include_computer: bool) -> ReportData:
+    return data if include_computer and data.include_event_computers else leave_out_computers(data)
+
+
 def write_csv(data: ReportData, path: Path, include_computer: bool = True) -> int:
+    data = _for_sharing(data, include_computer)
     with path.open("w", newline="", encoding="utf-8-sig") as fh:
         writer = csv.writer(fh)
         writer.writerow(CSV_COLUMNS)
         for e in data.events:
             row = e.to_row()
             row["note"] = data.event_notes.get(e.event_uid, "")
-            if not include_computer or not data.include_event_computers:
-                row["computer"] = ""
             writer.writerow([_csv_safe(row.get(c)) for c in CSV_COLUMNS])
         for visit in data.browser_visits:
             row = {"timestamp_utc": visit["timestamp_utc"], "source": visit["source"],
@@ -51,14 +57,14 @@ def write_csv(data: ReportData, path: Path, include_computer: bool = True) -> in
 
 
 def write_json(data: ReportData, path: Path, include_computer: bool = True) -> None:
+    data = _for_sharing(data, include_computer)
+
     def event_dict(e):
         row = e.to_row()
         row.pop("raw_event", None)
         row["fields"] = e.fields
         row.pop("fields_json", None)
         row["note"] = data.event_notes.get(e.event_uid, "")
-        if not include_computer or not data.include_event_computers:
-            row["computer"] = ""
         return row
 
     doc = {
@@ -69,7 +75,8 @@ def write_json(data: ReportData, path: Path, include_computer: bool = True) -> N
         "generated_at_utc": to_utc_iso(data.generated_at),
         "generated_by": data.app_version,
         "case_id": data.case_id,
-        "computer": data.computer if include_computer else None,
+        "computer": data.computer,
+        **({"computer_names_left_out": True} if data.computers_left_out else {}),
         "period": {
             "start_utc": to_utc_iso(data.start) if data.start else None,
             "end_utc": to_utc_iso(data.end) if data.end else None,
@@ -85,6 +92,49 @@ def write_json(data: ReportData, path: Path, include_computer: bool = True) -> N
         "limitations": LIMITATIONS,
     }
     path.write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def check_pdf(path: Path) -> int:
+    """Read a finished PDF back and return its page count. Raises ValueError when any part is missing.
+
+    A reader opens the file from its end: the index there gives the position of every part. A file that
+    was cut off, or that lost bytes in the middle, no longer agrees with its own index.
+    """
+    data = path.read_bytes()
+    end = re.search(rb"startxref\s+(\d+)\s+%%EOF\s*$", data[-256:])
+    if not data.startswith(b"%PDF-") or not end:
+        raise ValueError("The PDF file is cut off.")
+    start = int(end[1])
+    table = re.compile(rb"xref\s+0 (\d+)\s+((?:\d{10} \d{5} [nf]\s+)+)trailer").match(data, start)
+    if not table or int(table[1]) != len(entries := table[2].split()) // 3:
+        raise ValueError("The PDF index is damaged.")
+    offsets = {n: int(entries[n * 3]) for n in range(int(table[1])) if entries[n * 3 + 2] == b"n"}
+    following = dict(zip(sorted(offsets.values()), [*sorted(offsets.values())[1:], start], strict=True))
+    pages = 0
+    for number, offset in offsets.items():
+        body = data[offset : following[offset]]
+        if not body.startswith(b"%d 0 obj" % number) or b"endobj" not in body[-24:]:
+            raise ValueError("Part of the PDF is missing.")
+        pages += bool(re.search(rb"/Type\s*/Page(?!s)", body[:4096]))
+        stream = re.search(rb"/Length (\d+).*?stream\r?\n", body[:4096], re.S)
+        if b"\0" in (body[: stream.end()] if stream else body):
+            raise ValueError("Part of the PDF is damaged.")
+        if stream:
+            content = body[stream.end() : stream.end() + int(stream[1])]
+            if len(content) != int(stream[1]):
+                raise ValueError("Part of the PDF is missing.")
+            header = body[: stream.end()]
+            try:
+                if b"/ASCII85Decode" in header:
+                    content = base64.a85decode(content.strip().removesuffix(b"~>"))
+                if b"/FlateDecode" in header:
+                    zlib.decompress(content)
+            except (ValueError, zlib.error) as exc:
+                raise ValueError("Part of the PDF cannot be read.") from exc
+    declared = re.search(rb"/Count (\d+)", data)
+    if not pages or not declared or int(declared[1]) != pages:
+        raise ValueError("The PDF does not contain all of its pages.")
+    return pages
 
 
 def write_manifest(folder: Path, files: list[Path]) -> tuple[Path, str]:

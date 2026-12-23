@@ -239,7 +239,7 @@ def test_wheel_scrolls_settings_without_changing_values(window, qtbot):
     assert window.ctx.monitor.interval_s == 61
 
 
-def test_signin_check_explains_missing_reader_then_refreshes_after_access_changes(window, qtbot, monkeypatch):
+def test_signin_check_asks_windows_itself_then_refreshes_after_access_changes(window, qtbot, monkeypatch):
     from app.models.source import SourceState
     from app.services import elevation
 
@@ -247,11 +247,11 @@ def test_signin_check_explains_missing_reader_then_refreshes_after_access_change
     window._pass_finished(CollectionResult(unavailable={"security": "denied"}, finished_at=utc_now()))
     window.go("settings")
     settings = window.screens["settings"]
-    prompts = []
+    prompts, answers = [], [QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes]
 
     def confirm(owner, title, message, *args):
         prompts.append(message)
-        return QMessageBox.StandardButton.Yes
+        return answers.pop(0)
 
     def missing_reader():
         raise FileNotFoundError
@@ -262,12 +262,13 @@ def test_signin_check_explains_missing_reader_then_refreshes_after_access_change
     monkeypatch.setattr(elevation, "_read_current", lambda days: iter([failed(1).raw_event]))
     settings.admin_btn.click()
     qtbot.waitUntil(settings.admin_btn.isEnabled)
-    assert not prompts and "not included" in settings.sources_status.text()
+    assert len(prompts) == 1 and "administrator's permission" in prompts[0] and "Microsoft" in prompts[0]
+    assert "cancelled" in settings.sources_status.text()
     assert repo.get_setting("last_admin_import") is None
     monkeypatch.setattr(elevation.eventlog, "probe_channel", lambda _: (SourceState.AVAILABLE, "", BASE))
     settings.admin_btn.click()
     qtbot.waitUntil(lambda: repo.get_setting("last_admin_import") is not None and settings.admin_btn.isEnabled())
-    assert len(prompts) == 1 and "current access" in prompts[0]
+    assert len(prompts) == 2 and "current access" in prompts[1]
     assert settings.signins_btn.isVisible()
     window.go("overview")
     guide = window.screens["overview"]
@@ -329,16 +330,17 @@ def test_pivot_back_and_pin_across_searches(window, qtbot, monkeypatch):
     assert [e.event_uid for e in compared] == [a.event_uid, b.event_uid]
 
 
-def test_first_check_guides_to_last_hour(window, qtbot):
+def test_first_check_guides_to_the_time_away(window, qtbot):
     now = utc_now()
     window._pass_finished(CollectionResult(inserted=0, unavailable={"security": "denied"}, finished_at=now))
     guide = window.screens["overview"]
     qtbot.waitUntil(guide.first_review.isVisible)
     assert "0 events" in guide.import_note.text() and "check access" in guide.import_note.text()
-    guide._first_review()
+    assert guide.away_btn.text() in guide.import_note.text() and guide.access_btn.isVisible()
+    guide.away_btn.click()
     inv = window.screens["investigate"]
-    qtbot.waitUntil(lambda: inv.result is not None)
-    assert inv.result.end - inv.result.start == timedelta(hours=1)
+    qtbot.waitUntil(lambda: "manually" in inv.status.text())  # nothing is guessed when no lock was saved
+    assert inv.result is None
 
 
 def test_narrow_case_evidence_actions_fit_in_both_modes_and_themes(window, qtbot):

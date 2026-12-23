@@ -116,8 +116,8 @@ def test_live_refresh_keeps_a_multi_row_selection(window, qtbot):
 def test_overview_analyses_the_newest_records(window, qtbot, monkeypatch):
     monkeypatch.setattr("app.ui.screens.overview.ANALYSIS_LIMIT", 5)
     repo = window.ctx.repo
-    repo.insert_events([logon(minutes_ago(600 - i)) for i in range(20)])
-    repo.insert_events([cleared(minutes_ago(1))])  # newest record produces a finding
+    # One write: a load that is already running sees all of it or nothing. The newest record produces a finding.
+    repo.insert_events([*(logon(minutes_ago(600 - i)) for i in range(20)), cleared(minutes_ago(1))])
     ov = window.screens["overview"]
     window.go("overview")
     ov._loading = False

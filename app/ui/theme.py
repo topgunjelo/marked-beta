@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import ctypes
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QPalette
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QAbstractButton, QApplication, QWidget
+from shiboken6 import isValid
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,14 +18,16 @@ class Tokens:
     name: str
     bg: str  # primary background
     surface: str  # elevated surface
-    border: str
-    border_hover: str  # outlined controls on hover: one step stronger than border
+    border: str  # hairlines and panel edges: decoration, never the only sign of something
+    edge: str  # a button's outline: plain to see, but its label says what it is
+    control: str  # the outline of a field, list or box a person fills in: 3:1 on every page and panel
+    border_hover: str  # either outline under the pointer: one step stronger
     selected: str
     hover: str
     pressed: str
     text: str
     text2: str  # secondary
-    text3: str  # tertiary / disabled
+    text3: str  # disabled controls and small marks, never words a person needs
     input_bg: str
     primary_bg: str  # monochrome primary button
     primary_text: str
@@ -40,24 +44,24 @@ class Tokens:
 
 DARK = Tokens(
     name="dark",
-    bg="#111215", surface="#1D1E22", border="#303137", border_hover="#4A4B52", selected="#303137",
+    bg="#111215", surface="#1D1E22", border="#303137", edge="#4C4D55", control="#6C6D74", border_hover="#96979E", selected="#303137",
     hover="#26272C", pressed="#2B2C31",
-    text="#F5F5F7", text2="#85858B", text3="#5D5E64",
+    text="#F5F5F7", text2="#9FA0A6", text3="#6C6D74",
     input_bg="#17181B",
     primary_bg="#F5F5F7", primary_text="#111215", primary_hover="#FFFFFF",
-    focus="#A9A9AF", warning="#C8A560", error="#D57B72",
+    focus="#E1E1E6", warning="#C8A560", error="#DE8A81",
     scrollbar="#3A3B41", scrollbar_hover="#4A4B52", shadow="#000000",
     emboss_hi="#1FFFFFFF", emboss_lo="#99000000",
 )
 
 LIGHT = Tokens(
     name="light",
-    bg="#F5F5F7", surface="#FFFFFF", border="#E5E5E7", border_hover="#CDCDD2", selected="#E8E8ED",
+    bg="#F5F5F7", surface="#FFFFFF", border="#E5E5E7", edge="#C0C0C6", control="#8B8B91", border_hover="#5F5F65", selected="#E8E8ED",
     hover="#EDEDF0", pressed="#E3E3E8",
-    text="#1D1D1F", text2="#6E6E73", text3="#A1A1A6",
+    text="#1D1D1F", text2="#626268", text3="#8B8B91",
     input_bg="#FFFFFF",
     primary_bg="#1D1D1F", primary_text="#FFFFFF", primary_hover="#3A3A3C",
-    focus="#1D1D1F", warning="#8A6516", error="#B03A2E",
+    focus="#1D1D1F", warning="#7E5B12", error="#B03A2E",
     scrollbar="#CDCDD2", scrollbar_hover="#B4B4BA", shadow="#000000",
     emboss_hi="#E6FFFFFF", emboss_lo="#29000000",
 )
@@ -97,14 +101,7 @@ QScrollArea {{ background: transparent; border: none; }}
 QScrollArea > QWidget > QWidget {{ background: transparent; }}
 
 QWidget#Sidebar {{ background: {t.bg}; border-right: 1px solid {t.border}; }}
-QWidget#Splash {{ background: {t.bg}; border: 1px solid {t.border}; }}
-QPushButton[nav="true"] {{
-    text-align: left; padding: 7px 12px; border: none; border-radius: 7px;
-    background: transparent; color: {t.text2}; font-size: 13px; font-weight: 500;
-}}
-QPushButton[nav="true"]:hover {{ background: {t.hover}; color: {t.text}; }}
-QPushButton[nav="true"]:checked {{ background: {t.selected}; color: {t.text}; }}
-QPushButton[nav="true"]:focus-visible {{ border: 1px solid {t.focus}; }}
+QWidget#Splash {{ background: {t.bg}; }}
 
 QLabel {{ background: transparent; }}
 QLabel[role="title"] {{ font-size: 22px; font-weight: 600; }}
@@ -112,7 +109,6 @@ QLabel[role="section"] {{ font-size: 15px; font-weight: 600; }}
 QLabel[role="subsection"] {{ font-size: 13px; font-weight: 600; }}
 QLabel[role="secondary"] {{ color: {t.text2}; }}
 QLabel[role="caption"] {{ color: {t.text2}; font-size: 12px; }}
-QLabel[role="tertiary"] {{ color: {t.text3}; font-size: 12px; }}
 QLabel[role="figure"] {{ font-size: 26px; font-weight: 500; }}
 QLabel[role="mono"] {{ font-family: "{MONO}", "Cascadia Mono", Consolas, monospace; font-size: 12px; }}
 QLabel[role="monomuted"] {{ font-family: "{MONO}", "Cascadia Mono", Consolas, monospace; font-size: 12px; color: {t.text2}; }}
@@ -128,30 +124,36 @@ QFrame[vdivider="true"] {{ background: {t.border}; border: none; max-width: 1px;
 /* Buttons. Two kinds only: primary (filled, one per area) and outlined secondary (everything else).
    No borderless text buttons: every clickable control shows its edge before it is hovered. */
 QPushButton {{
-    background: {t.surface}; color: {t.text}; border: 1px solid {t.border}; border-radius: 7px;
+    background: {t.surface}; color: {t.text}; border: 1px solid {t.edge}; border-radius: 7px;
     padding: 6px 14px; font-weight: 500; min-height: 18px;
 }}
 QPushButton:hover {{ background: {t.hover}; border-color: {t.border_hover}; }}
 QPushButton:pressed {{ background: {t.pressed}; border-color: {t.border_hover}; }}
 QPushButton:disabled {{ color: {t.text3}; background: {t.bg}; border-color: {t.border}; }}
-QPushButton:focus-visible {{ border: 1px solid {t.focus}; }}
 QPushButton:checked {{ background: {t.selected}; border-color: {t.border_hover}; }}
 QPushButton[compact="true"] {{ padding: 4px 10px; }}
+/* Qt style sheets have no :focus-visible. ThemeManager sets keyboard="true" on the control reached by key. */
+QPushButton[keyboard="true"] {{ border: 2px solid {t.focus}; padding: 5px 13px; }}
+QPushButton[compact="true"][keyboard="true"] {{ padding: 3px 9px; }}
 QPushButton[primary="true"] {{ background: {t.primary_bg}; color: {t.primary_text}; border: 1px solid {t.primary_bg}; }}
 QPushButton[primary="true"]:hover {{ background: {t.primary_hover}; border-color: {t.primary_hover}; }}
 QPushButton[primary="true"]:pressed {{ background: {t.primary_hover}; border-color: {t.focus}; }}
 QPushButton[primary="true"]:disabled {{ background: {t.selected}; color: {t.text3}; border-color: {t.selected}; }}
-QPushButton[primary="true"]:focus-visible {{ border: 2px solid {t.focus}; }}
+QPushButton[primary="true"][keyboard="true"] {{ border: 2px solid {t.primary_bg}; }}  /* Button paints the ring */
+QPushButton[opens="true"] {{ padding-right: 29px; }}
+QPushButton[opens="true"][compact="true"] {{ padding-right: 25px; }}
 QPushButton[danger="true"] {{ color: {t.error}; }}
 QPushButton[danger="true"]:disabled {{ color: {t.text3}; }}
 QPushButton[segment="true"] {{ border-radius: 0px; padding: 5px 16px; }}
 QPushButton[segment="first"] {{ border-top-right-radius: 0; border-bottom-right-radius: 0; padding: 5px 16px; }}
 QPushButton[segment="last"] {{ border-top-left-radius: 0; border-bottom-left-radius: 0; padding: 5px 16px; }}
+QPushButton[segment][keyboard="true"] {{ padding: 4px 15px; }}
 
 QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QDateTimeEdit, QComboBox {{
-    background: {t.input_bg}; border: 1px solid {t.border}; border-radius: 7px; padding: 5px 8px;
-    selection-background-color: {t.selected}; selection-color: {t.text};
+    background: {t.input_bg}; border: 1px solid {t.control}; border-radius: 7px; padding: 5px 8px;
+    selection-background-color: {t.selected}; selection-color: {t.text}; placeholder-text-color: {t.text2};
 }}
+QLineEdit:hover, QPlainTextEdit:hover, QSpinBox:hover, QDateTimeEdit:hover, QComboBox:hover {{ border-color: {t.border_hover}; }}
 QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QSpinBox:focus, QDateTimeEdit:focus, QComboBox:focus {{
     border: 1px solid {t.focus};
 }}
@@ -169,13 +171,14 @@ QSpinBox::up-button, QSpinBox::down-button, QDateTimeEdit::up-button, QDateTimeE
 QDateTimeEdit {{ font-family: "{MONO}", "Cascadia Mono", Consolas, monospace; font-size: 12px; }}
 
 QCheckBox, QRadioButton {{ spacing: 8px; background: transparent; }}
-QCheckBox::indicator, QRadioButton::indicator {{ width: 15px; height: 15px; border: 1px solid {t.text3}; background: {t.input_bg}; }}
+QCheckBox::indicator, QRadioButton::indicator {{ width: 15px; height: 15px; border: 1px solid {t.control}; background: {t.input_bg}; }}
 QCheckBox::indicator {{ border-radius: 4px; }}
 QRadioButton::indicator {{ border-radius: 8px; }}
 QCheckBox::indicator:checked {{ background: {t.text}; border-color: {t.text}; image: url("{icons['check']}"); }}
 QRadioButton::indicator:checked {{ background: {t.input_bg}; border: 1px solid {t.text}; image: url("{icons['dot']}"); }}
 QCheckBox::indicator:hover, QRadioButton::indicator:hover {{ border-color: {t.text2}; }}
-QCheckBox:focus-visible, QRadioButton:focus-visible {{ color: {t.text}; text-decoration: underline; }}
+QCheckBox[keyboard="true"]::indicator, QRadioButton[keyboard="true"]::indicator {{ border: 2px solid {t.focus}; width: 13px; height: 13px; }}
+QCheckBox[keyboard="true"], QRadioButton[keyboard="true"] {{ text-decoration: underline; }}
 
 QTableView, QListView, QTreeView, QListWidget {{
     background: {t.surface}; border: 1px solid {t.border}; border-radius: 10px; gridline-color: transparent;
@@ -230,7 +233,7 @@ def _palette(t: Tokens) -> QPalette:
         (QPalette.Window, t.bg), (QPalette.WindowText, t.text), (QPalette.Base, t.surface),
         (QPalette.AlternateBase, t.surface), (QPalette.Text, t.text), (QPalette.Button, t.surface),
         (QPalette.ButtonText, t.text), (QPalette.Highlight, t.selected), (QPalette.HighlightedText, t.text),
-        (QPalette.ToolTipBase, t.surface), (QPalette.ToolTipText, t.text), (QPalette.PlaceholderText, t.text3),
+        (QPalette.ToolTipBase, t.surface), (QPalette.ToolTipText, t.text), (QPalette.PlaceholderText, t.text2),
         (QPalette.Mid, t.border), (QPalette.Dark, t.border), (QPalette.Light, t.surface), (QPalette.Link, t.text),
     ):
         p.setColor(role, c(value))
@@ -239,15 +242,26 @@ def _palette(t: Tokens) -> QPalette:
     return p
 
 
-def set_title_bar_dark(widget: QWidget, dark: bool) -> None:
-    """Match the native Windows title bar to the theme (DWMWA_USE_IMMERSIVE_DARK_MODE)."""
+def _set_dwm(widget: QWidget, attribute: int, value: int) -> None:
     if sys.platform != "win32":
         return
     try:
-        value = ctypes.c_int(1 if dark else 0)
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(ctypes.c_void_p(int(widget.winId())), 20, ctypes.byref(value), 4)
+        data = ctypes.c_int(value)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(ctypes.c_void_p(int(widget.winId())), attribute, ctypes.byref(data), 4)
     except (OSError, AttributeError):
         pass
+
+
+def set_title_bar_dark(widget: QWidget, dark: bool) -> None:
+    """Match the native title bar to the theme. Windows 11 also takes the canvas colour; Windows 10 ignores it."""
+    bg = QColor((DARK if dark else LIGHT).bg)
+    _set_dwm(widget, 20, 1 if dark else 0)  # DWMWA_USE_IMMERSIVE_DARK_MODE
+    _set_dwm(widget, 35, bg.red() | bg.green() << 8 | bg.blue() << 16)  # DWMWA_CAPTION_COLOR, 0x00BBGGRR
+
+
+def set_window_transitions(widget: QWidget, enabled: bool) -> None:
+    """Turn the Windows open and close animation of one window off or on (DWMWA_TRANSITIONS_FORCEDISABLED)."""
+    _set_dwm(widget, 3, 0 if enabled else 1)
 
 
 _current: Tokens = LIGHT
@@ -266,9 +280,19 @@ class ThemeManager(QObject):
         self.app = app
         self.mode = mode
         self.tokens = LIGHT
+        app.focusChanged.connect(self._mark_keyboard_focus)
         hints = QGuiApplication.styleHints()
         if hasattr(hints, "colorSchemeChanged"):
             hints.colorSchemeChanged.connect(lambda *_: self.mode == "system" and self.apply())
+
+    @staticmethod
+    def _mark_keyboard_focus(old: QWidget | None, new: QWidget | None) -> None:
+        """Buttons and boxes show where the keyboard is, and stay quiet when they are clicked."""
+        for widget, on in ((old, False), (new, new is not None and new.window().testAttribute(Qt.WidgetAttribute.WA_KeyboardFocusChange))):
+            if isinstance(widget, QAbstractButton) and isValid(widget) and bool(widget.property("keyboard")) != on:
+                widget.setProperty("keyboard", on)
+                repolish(widget)
+                widget.update()
 
     def system_is_dark(self) -> bool:
         hints = QGuiApplication.styleHints()
@@ -277,6 +301,19 @@ class ThemeManager(QObject):
     def set_mode(self, mode: str) -> None:
         self.mode = mode
         self.apply()
+
+    @contextmanager
+    def styled_once(self):
+        """Build a large widget tree unstyled, then style it in one pass.
+
+        With the stylesheet active, Qt restyles the whole branch every time a widget joins a parent.
+        For the main window that is most of the build time.
+        """
+        self.app.setStyleSheet("")
+        try:
+            yield
+        finally:
+            self.app.setStyleSheet(stylesheet(self.tokens))
 
     def apply(self) -> None:
         dark = self.system_is_dark() if self.mode == "system" else self.mode == "dark"

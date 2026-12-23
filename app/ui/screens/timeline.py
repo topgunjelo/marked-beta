@@ -123,7 +123,7 @@ class TimelineScreen(QWidget):
         scope_layout.addWidget(self.back_btn)
         self.scope_row.hide()
         lay.addWidget(self.scope_row)
-        toggles = FlowLayout(h_spacing=12)
+        toggles = FlowLayout(h_spacing=10)
         toggles.addWidget(self.background)
         toggles.addWidget(self.bookmarked)
         self.add_case_btn = button("Add selection to case…")
@@ -136,7 +136,8 @@ class TimelineScreen(QWidget):
         self.save_view_btn = button("Bookmark view for case…")
         self.save_view_btn.clicked.connect(self._choose_bookmark_case)
         toggles.addWidget(self.save_view_btn)
-        self.tools = button("Investigator tools")
+        self.tools = button("Tools")
+        self.tools.setAccessibleName("Investigator tools")
         tools_menu = QMenu(self.tools)
         tools_menu.aboutToShow.connect(self._build_tools)
         self.tools.setMenu(tools_menu)
@@ -166,7 +167,9 @@ class TimelineScreen(QWidget):
         self.model.modelAboutToBeReset.connect(self._remember_selection)
         self.model.modelReset.connect(self._restore_selection)
 
-        self.empty = EmptyState("", "")
+        self.reveal_btn = button("")
+        self.reveal_btn.clicked.connect(self._reveal)
+        self.empty = EmptyState("", "", [self.reveal_btn])
         self.empty.setVisible(False)
         split = QSplitter(Qt.Orientation.Horizontal)
         left = QWidget()
@@ -208,11 +211,11 @@ class TimelineScreen(QWidget):
 
     def _apply_wording(self, simple: bool) -> None:
         self.tools.setVisible(not simple)
+        self.save_view_btn.setVisible(simple)  # in Advanced it is the first of the tools, so one line holds everything
         self.compare_btn.setVisible(not simple)
         self.pin_row.setVisible(not simple and self._pinned_uid is not None)
         self._compare_state()
-        self.search.setPlaceholderText("Search for a name, program, word or event ID" if simple
-                                       else "Search descriptions, accounts, programs or an event ID")
+        self.search.setPlaceholderText("Search names, words or IDs")
         self.search.setAccessibleName("Search activity" if simple else "Search records")
         self.category.setItemText(0, "All types" if simple else "All categories")
         for i, c in enumerate(Category, start=1):
@@ -227,17 +230,15 @@ class TimelineScreen(QWidget):
         for combo in (self.period, self.category, self.severity, self.source):
             for i in range(combo.count()):
                 combo.setItemData(i, combo.itemText(i), Qt.ItemDataRole.ToolTipRole)
-            combo.updateGeometry()
-        self.filters.updateGeometry()
-        self._place_filters()
+        self._fit_filters()
         self.background.setText("Show routine Windows activity" if simple else "Show background activity")
         self.background.setToolTip(
             "Things Windows does by itself, like its own services signing in and startup markers" if simple
             else "Service sign-ins, boot markers and other routine operating-system records")
         self.empty.title.setText("Nothing matches" if simple else "No matching records")
-        self.empty.body.setText(
-            "Nothing stored matches these filters. Widen the period, clear the search, or check for new activity."
-            if simple else "Nothing stored matches these filters. Widen the period, clear the search, or collect new records.")
+        tip = ("Finds words in descriptions, accounts, programs, folders, devices and every other recorded detail. "
+               "A number finds an event ID, record number or process ID. Fingerprints work from their first 8 characters.")
+        self.search.setToolTip(tip)
         self._set_new_text()
         if not self.header.subtitle.isHidden():
             self._total_changed(self.model.total)
@@ -252,10 +253,18 @@ class TimelineScreen(QWidget):
         word = ("event" if n == 1 else "events") if self.ctx.simple else ("record" if n == 1 else "records")
         self.new_btn.setText(f"Show {n:,} new {word}")
 
-    SEARCH_MIN = 260  # the search field never gets narrower than this beside the filters
+    SEARCH_MIN = 210  # the search field never gets narrower than this beside the filters
 
     def resizeEvent(self, e) -> None:  # noqa: N802 - Qt override
         super().resizeEvent(e)
+        self._place_filters()
+
+    def _fit_filters(self) -> None:
+        for combo in (self.period, self.category, self.severity, self.source):
+            combo.setToolTip(combo.currentText())
+            combo.updateGeometry()
+        self.filters.layout().invalidate()
+        self.filters.updateGeometry()
         self._place_filters()
 
     def _place_filters(self) -> None:
@@ -346,6 +355,7 @@ class TimelineScreen(QWidget):
     def _build_tools(self):
         menu = self.tools.menu()
         menu.clear()
+        menu.addAction("Bookmark view for case…", self._choose_bookmark_case)
         menu.addAction("Save current search…", self._save_query)
         queries = self.ctx.repo.get_setting("timeline_queries", {})
         saved = menu.addMenu("Saved searches")
@@ -381,7 +391,7 @@ class TimelineScreen(QWidget):
         view["relative"] = self.period.currentIndex() if isinstance(self.period.currentData(), timedelta) else None
         queries[name] = view
         self.ctx.repo.set_setting("timeline_queries", queries)
-        self.ctx.status_message.emit("Saved in Investigator tools → Saved searches.")
+        self.ctx.status_message.emit("Saved in Tools → Saved searches.")
 
     def _run_query(self, name):
         view = self.ctx.repo.get_setting("timeline_queries", {}).get(name)
@@ -499,6 +509,7 @@ class TimelineScreen(QWidget):
 
     def refresh(self, keep_position: bool = False) -> None:
         self._debounce.stop()
+        self._fit_filters()
         self._stale = False
         self.new_btn.setVisible(False)
         if keep_position:
@@ -676,6 +687,46 @@ class TimelineScreen(QWidget):
         self.header.subtitle.setText(f"{total:,} {noun} match{'es' if total == 1 else ''}{bg}")
         self.table.setVisible(total > 0)
         self.empty.setVisible(total == 0)
+        if total == 0:
+            self._explain_empty()
+
+    def _explain_empty(self) -> None:
+        """Say what was looked at, and whether a filter is what hides the answer."""
+        flt = self.model.filter
+        simple = self.ctx.simple
+        repo = self.ctx.repo
+        where = " in this case" if flt.case_id else ""
+        typed = self.search.text().strip()
+        self._hidden_by = ""
+
+        def many(n: int) -> str:
+            noun = "event" if simple else "record"
+            return f"{n:,} matching {noun}{'' if n == 1 else 's'}{where} {'is' if n == 1 else 'are'}"
+
+        if not flt.include_background and (n := repo.count_events(replace(flt, include_background=True))):
+            self._hidden_by = "routine"
+            text = f"{many(n)} hidden because Windows records {'it' if n == 1 else 'them'} as a matter of routine."
+        elif n := repo.count_events(replace(self._scope, text=flt.text, text_alternatives=flt.text_alternatives,
+                                            local_only=flt.local_only)):
+            self._hidden_by = "filters"
+            text = f"{many(n)} outside the filters you chose."
+        elif typed:
+            text = (f"Nothing saved{where} contains “{typed}”. Marked looked in descriptions, accounts, programs, computer names, "
+                    "every recorded detail, IDs and fingerprints. This does not prove that it never happened.")
+        else:
+            text = f"Nothing is saved{where} yet." if where else (
+                "Nothing is saved yet. Check for new activity on Overview." if simple else
+                "Nothing is saved yet. Collect records on Overview.")
+        self.empty.body.setText(text)
+        self.reveal_btn.setText({"routine": "Show routine activity", "filters": "Clear the filters"}.get(self._hidden_by, ""))
+        self.reveal_btn.setVisible(bool(self._hidden_by))
+
+    def _reveal(self) -> None:
+        if self._hidden_by == "routine":
+            self.background.setChecked(True)
+        elif self._hidden_by == "filters":
+            self._set_controls(search=self.search.text())
+            self.refresh()
 
     def _compare_state(self, *_args) -> None:
         selected = self.table.selectionModel().selectedRows()

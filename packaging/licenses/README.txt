@@ -11,6 +11,10 @@ https://doc.qt.io/qtforpython-6/licenses.html
 https://code.qt.io/cgit/qt/
 https://code.qt.io/cgit/pyside/pyside-setup.git/
 
+Marked 0.3.0 contains Qt 6.12.0 and Qt for Python 6.12.0, unmodified. Their complete source code
+https://download.qt.io/official_releases/qt/6.12/6.12.0/single/
+https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.12.0-src/
+
 The Qt license texts in this folder come from the Qt Base source tree.
 https://github.com/qt/qtbase/tree/v6.12.0/LICENSES
 

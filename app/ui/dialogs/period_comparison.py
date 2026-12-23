@@ -1,7 +1,7 @@
 """Explicitly scoped Advanced Timeline views."""
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
-from PySide6.QtCore import QDateTime, Qt
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 from app.core.timeutil import utc_now
 from app.models.event import Category
 from app.services.research import compare_periods
-from app.ui.components.widgets import DateTimeBox, button, label
+from app.ui.components.widgets import DateTimeBox, button, label, open_size
 from app.ui.tasks import run_task
 
 
@@ -24,7 +24,7 @@ class PeriodComparison(QDialog):
     def __init__(self, parent, scope):
         super().__init__(parent)
         self.setWindowTitle("Compare periods")
-        self.resize(570, 500)
+        open_size(self, 570, 500)
         self.scope = scope
         self.ctx = parent.ctx
         layout = QVBoxLayout(self)
@@ -40,7 +40,7 @@ class PeriodComparison(QDialog):
             form.addWidget(label(name), i, 0)
             end = anchor - timedelta(days=1-i)
             for j, (role, dt) in enumerate((("Start", end - timedelta(days=1) + timedelta(seconds=1)), ("End", end))):
-                box = DateTimeBox(QDateTime.fromSecsSinceEpoch(int(dt.timestamp())))
+                box = DateTimeBox(dt)
                 box.setDisplayFormat("dd MMM yyyy HH:mm:ss")
                 box.setAccessibleName(f"{role} of period {name}")
                 box.dateTimeChanged.connect(self._edited)
@@ -69,7 +69,7 @@ class PeriodComparison(QDialog):
         self.message.setText("Compare again to update the counts.")
 
     def _run(self):
-        times = [datetime.fromtimestamp(b.dateTime().toSecsSinceEpoch(), UTC) for b in self.bounds]
+        times = [b.moment(latest=i % 2 == 1) for i, b in enumerate(self.bounds)]
         self.table.setRowCount(0)
         for w in [*self.bounds, self.compare]:
             w.setEnabled(False)
@@ -98,7 +98,7 @@ class PeriodComparison(QDialog):
 def show_origins(parent, event):
     dialog = QDialog(parent)
     dialog.setWindowTitle("Collection history")
-    dialog.resize(550, 380)
+    open_size(dialog, 550, 380)
     layout = QVBoxLayout(dialog)
     layout.addWidget(label("Acquisitions for this event", "section"))
     db = parent.ctx.repo.conn

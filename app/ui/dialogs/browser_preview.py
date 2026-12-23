@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.forensics.chrome_history import EMPTY, read_preview
-from app.ui.components.widgets import label
+from app.ui.components.widgets import label, open_size
 from app.ui.tasks import run_task
 
 
@@ -52,7 +52,7 @@ def preview_visits(owner, result):
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
-        dialog.resize(650, 420)
+        open_size(dialog, 650, 420)
         if dialog.exec() and owner.result is result:
             result.browser_visits = [v for i, v in enumerate(visits)
                                      if choices.item(i).checkState() == Qt.CheckState.Checked]

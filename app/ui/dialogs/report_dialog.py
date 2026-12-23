@@ -25,8 +25,8 @@ from PySide6.QtWidgets import (
 from app.core.paths import reports_dir
 from app.core.timeutil import format_local, utc_now
 from app.forensics import plain_language as plain
-from app.reporting.model import ReportData
-from app.reporting.pdf_report import MAX_TIMELINE_ROWS
+from app.reporting.model import MAX_TIMELINE_ROWS, ReportData
+from app.reporting.privacy import leave_out_computers
 from app.services.collection import CollectionService
 from app.services.investigation import InvestigationResult, InvestigationService
 from app.services.reports import (
@@ -36,9 +36,8 @@ from app.services.reports import (
     report_folder_name,
     write_report,
 )
-from app.ui.components.widgets import DateTimeBox, button, label, literal_auto_text
+from app.ui.components.widgets import ChoiceBox, DateTimeBox, button, label, literal_auto_text
 from app.ui.context import AppContext
-from app.ui.screens.investigate import from_qdt, to_qdt
 from app.ui.tasks import run_task
 
 
@@ -80,7 +79,7 @@ class ReportForm(QWidget):
         group = QButtonGroup(self)
         group.addButton(self.mode_case)
         group.addButton(self.mode_period)
-        self.case_combo = QComboBox()
+        self.case_combo = ChoiceBox()
         self.case_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.case_combo.setMinimumContentsLength(24)
         self.case_combo.setAccessibleName("Case")
@@ -90,14 +89,11 @@ class ReportForm(QWidget):
         sl.addLayout(row)
         prow = QHBoxLayout()
         prow.addWidget(self.mode_period)
-        now = utc_now()
-        self.start = DateTimeBox(to_qdt(now - timedelta(days=1)))
-        self.end = DateTimeBox(to_qdt(now))
+        now = utc_now().replace(second=0, microsecond=0)
+        self.start = DateTimeBox(now - timedelta(days=1))
+        self.end = DateTimeBox(now)
         self.start.setAccessibleName("Start of report period")
         self.end.setAccessibleName("End of report period")
-        for w in (self.start, self.end):
-            w.setDisplayFormat("dd MMM yyyy  HH:mm")
-            w.setCalendarPopup(True)
         prow.addWidget(self.start)
         prow.addWidget(label("to", "secondary"))
         prow.addWidget(self.end)
@@ -126,8 +122,9 @@ class ReportForm(QWidget):
             frow.addWidget(c)
         frow.addStretch(1)
         lay.addLayout(frow)
-        self.include_computer = QCheckBox("Include computer names in dedicated fields")
+        self.include_computer = QCheckBox("Include computer names")
         self.include_computer.setChecked(bool(ctx.prefs.get("report_include_computer")))
+        self.include_computer.setToolTip("When off, [computer] replaces the name in accounts, descriptions and notes too.")
         lay.addWidget(self.include_computer)
         self.include_visits = QCheckBox("Include selected browser domains, times, source and origin")
         lay.addWidget(self.include_visits)
@@ -269,7 +266,7 @@ class ReportForm(QWidget):
             if self.mode_case.isChecked():
                 case_id = self.case_combo.currentData()
             else:
-                start, end = from_qdt(self.start.dateTime()), from_qdt(self.end.dateTime())
+                start, end = self.start.moment(), self.end.moment(latest=True)
                 if end <= start:
                     self._error("The end of the period must be after the start.")
                     return
@@ -289,7 +286,7 @@ class ReportForm(QWidget):
             data.title = title
             if simple:  # a plain-language block at the top of the PDF; every technical section stays
                 data.plain_summary = plain.report_summary(data.summary, data.findings)
-            return data
+            return data if include else leave_out_computers(data)
 
         revision = self._revision
         self.create_btn.setEnabled(False)
@@ -310,10 +307,11 @@ class ReportForm(QWidget):
             files = [name for box, name in ((self.pdf, "report.pdf"), (self.csv, "events.csv"),
                                             (self.json, "report.json")) if box.isChecked()]
             lines = [
-                f"Computer name: {'included' if include else 'excluded'} in dedicated fields only.",
+                "Computer name: included." if include else
+                "Computer name: excluded everywhere. [computer] stands in its place in records, sentences and notes.",
                 "Browser visits: excluded." if not visits else
                 f"Selected browser visits: {len(data.browser_visits):,} (domain, time, source and origin).",
-                "Account and device names, file paths, websites and other identifiers can still appear in "
+                "Account names and IDs, device names, file paths, websites and other identifiers can still appear in "
                 "Windows records and notes.",
                 f"The title is used in the folder name: {report_folder_name(data)}",
                 f"Files: {', '.join([*files, 'SHA256SUMS.txt'])}",

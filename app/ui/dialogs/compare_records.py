@@ -13,9 +13,10 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from app.core.text import visible
 from app.core.timeutil import format_local
 from app.models.event import Event
-from app.ui.components.widgets import button, label
+from app.ui.components.widgets import button, choose_row, label, open_size
 
 
 def record_identity(event: Event) -> str:
@@ -43,7 +44,7 @@ class CompareRecordsDialog(QDialog):
     def __init__(self, a: Event, b: Event, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Compare records")
-        self.resize(820, 570)
+        open_size(self, 820, 570)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 16)
         layout.setSpacing(10)
@@ -68,7 +69,7 @@ class CompareRecordsDialog(QDialog):
         self.table.setWordWrap(False)
         for i, row in enumerate(self.rows):
             for j, value in enumerate(row):
-                self.table.setItem(i, j, QTableWidgetItem(display_value(value)))
+                self.table.setItem(i, j, QTableWidgetItem(visible(display_value(value))))
         layout.addWidget(self.table, 3)
         self.values = QPlainTextEdit()
         self.values.setReadOnly(True)
@@ -95,9 +96,9 @@ class CompareRecordsDialog(QDialog):
         if first is None:
             self.values.clear()
         elif current < 0 or self.table.isRowHidden(current):
-            self.table.setCurrentCell(first, 0)
+            choose_row(self.table, first)
 
     def _read_values(self, row: int, *_args) -> None:
         if row >= 0:
             name, a, b = self.rows[row]
-            self.values.setPlainText(f"{name} · A\n{display_value(a)}\n\n{name} · B\n{display_value(b)}")
+            self.values.setPlainText(visible(f"{name} · A\n{display_value(a)}\n\n{name} · B\n{display_value(b)}"))

@@ -52,7 +52,9 @@ def test_later_security_log_cannot_give_broad_coverage(repo):
 def test_large_store_index_preserves_literal_alias_and_id_search(repo):
     events = [lock(0), logon(1, user='sam%"_'), failed(2), process(3, r"C:\tmp\unique-search-name.exe")]
     repo.insert_events(events)
-    filters = [EventFilter(text=text) for text in ('%"_', 'AM%"_', "4688", "nique-search", "xx", "²", "9" * 25)]
+    filters = [EventFilter(text=text) for text in ('%"_', 'AM%"_', "4688", "nique-search", "xx", "²", "9" * 25,
+                                               r"C:\tmp\unique", "FIXTURE-PC", events[2].event_uid, events[3].raw_event_hash[:12],
+                                               str(events[0].record_id), "0xC000006A", "TargetUserName")]
     filters.append(EventFilter(text="wrong code", text_alternatives=("password",)))
     def matches(f):
         return {r["event_uid"] for r in repo.query_events(f)}
@@ -64,7 +66,7 @@ def test_large_store_index_preserves_literal_alias_and_id_search(repo):
     assert repo.insert_events(events) == 0
     assert repo.insert_events([logon(5)]) == 1
     assert repo.delete_all_events() == 5
-    assert not repo.conn.execute("SELECT rowid FROM event_search(?)", ('"unique-search"',)).fetchall()
+    assert not repo.conn.execute("SELECT rowid FROM evidence_search(?)", ('"uni" AND "nam"',)).fetchall()
 
 
 @pytest.mark.parametrize("formats", [{"pdf"}, {"pdf", "csv"}, {"pdf", "json"}])

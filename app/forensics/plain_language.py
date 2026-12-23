@@ -12,8 +12,29 @@ from __future__ import annotations
 import ntpath
 import re
 
-from app.forensics.normalization.normalizer import FAILURE_REASONS
-from app.forensics.sources import OBSERVER, SECURITY_AUDITING, WLAN, WLAN_PROVIDER
+from app.forensics.normalization.normalizer import (
+    FAILURE_REASONS,
+    defender_setting,
+    firewall_networks,
+    firewall_rule_name,
+    firewall_switch,
+    threat_file,
+)
+from app.forensics.sources import (
+    APPLICATION,
+    APPX,
+    APPX_PROVIDER,
+    DEFENDER,
+    DEFENDER_PROVIDER,
+    FIREWALL,
+    FIREWALL_PROVIDER,
+    OBSERVER,
+    POWERSHELL,
+    POWERSHELL_PROVIDER,
+    SECURITY_AUDITING,
+    WLAN,
+    WLAN_PROVIDER,
+)
 from app.models.event import Category, Event, Severity
 
 SIMPLE, ADVANCED = "simple", "advanced"
@@ -28,6 +49,9 @@ CATEGORY = {
     Category.AUDIT: "Activity history cleared",
     Category.NETWORK: "Network activity",
     Category.FILE: "Files created or overwritten",
+    Category.SOFTWARE: "Programs and apps installed",
+    Category.PROTECTION: "Virus protection and firewall",
+    Category.SCRIPT: "PowerShell scripts",
 }
 
 SEVERITY = {
@@ -40,6 +64,11 @@ SEVERITY = {
 COVERAGE = {"Broad": "Good", "Partial": "Some gaps", "Limited": "Big gaps"}
 
 SOURCE = {
+    "defender": "Virus protection history",
+    "installs": "Installed programs",
+    "apps": "Installed apps",
+    "firewall": "Firewall changes",
+    "powershell": "PowerShell scripts",
     "wlan": "Wi-Fi history",
     "security": "Windows sign-in records",
     "system": "Windows system records",
@@ -50,6 +79,11 @@ SOURCE = {
     "observer": "Marked's session tracking",
 }
 SOURCE_BY_CHANNEL = {
+    DEFENDER: SOURCE["defender"],
+    APPLICATION: SOURCE["installs"],
+    APPX: SOURCE["apps"],
+    FIREWALL: SOURCE["firewall"],
+    POWERSHELL: SOURCE["powershell"],
     WLAN: SOURCE["wlan"],
     "Security": "Windows sign-in records",
     "System": "Windows system records",
@@ -61,6 +95,11 @@ SOURCE_BY_CHANNEL = {
 }
 
 SOURCE_COVERS = {
+    "defender": "Files Microsoft Defender detected and what it did, and times its protection was turned off or told to skip something.",
+    "installs": "Programs added or removed with Windows' own installer. Many programs use a different one and won't appear.",
+    "apps": "Apps from the Microsoft Store and similar apps being added, updated or removed.",
+    "firewall": "The firewall being turned off or on, and changes to what it allows.",
+    "powershell": "Scripts that Windows saved because they contain commands worth a closer look. The text can hold private information.",
     "wlan": "When this computer joined or left a Wi-Fi network.",
     "security": "Sign-in attempts, sign-outs and history clearing. Windows can also record locks, unlocks and program starts if the relevant settings are on.",
     "system": "Startup, shutdown, sleep, wake, service installations, sign-in notices and history clearing.",
@@ -68,7 +107,8 @@ SOURCE_COVERS = {
     "devices": "When Windows set up, started or removed USB devices from its device list.",
     "storage": "USB drives and memory cards that Windows noticed, with their make, model and size when available.",
     "sysmon": "Program starts, network and file activity, depending on how Sysmon is set up.",
-    "observer": "Locks, unlocks and other session changes reported to Marked while it was running.",
+    "observer": "Locks, unlocks and other session changes reported to Marked while it was running. "
+                "Also when Marked itself was opened, closed, kept open or cut off.",
 }
 
 SOURCE_STATE = {
@@ -77,12 +117,14 @@ SOURCE_STATE = {
     "access_denied": "Needs permission",
     "not_installed": "Source unavailable",
     "error": "Couldn't be read",
+    "off": "Turned off",
     "unknown": "Not checked yet",
 }
 
 SOURCE_HELP = {
-    "security": "Use “Check sign-in history…” to test access. The optional Security Reader is separate from this beta. "
-                "Ask your PC administrator about read access if needed.",
+    "powershell": "This is off until you choose it below, because a script can hold a password or other private text.",
+    "security": "Windows shows its sign-in records only with an administrator's permission. “Check sign-in history…” "
+                "asks for it, once for each check.",
     "sysmon": "Sysmon is an optional free tool from Microsoft. Marked works without it and never installs it.",
 }
 
@@ -107,6 +149,10 @@ PLAIN_SEARCH_ALIASES = {
     "unlocked": ["unlocked"],
     "cleared": ["cleared"],
     "background program": ["Service installed"],
+    "installed": ["installed"],
+    "virus": ["Microsoft Defender"],
+    "antivirus": ["Microsoft Defender"],
+    "script": ["PowerShell script"],
 }
 
 
@@ -223,6 +269,13 @@ def _describe(e: Event) -> str | None:  # noqa: C901 - one branch per record typ
             6: "Marked received a sign-out notice",
             7: "The computer was locked",
             8: "The computer was unlocked",
+            101: "Marked was opened",
+            102: "Marked was closed with Quit" + (", after Windows checked who it was" if d.get("verified") == "yes" else ""),
+            103: "Marked was closed by Windows or an update",
+            104: "Someone tried to close Marked, and Windows did not confirm who it was",
+            105: "Marked stopped without being closed properly",
+            106: "Marked's own record of locks and unlocks was turned off",
+            107: "Marked's own record of locks and unlocks was turned on",
         }.get(i)
     if p == SECURITY_AUDITING:
         ltype = _int(d.get("LogonType"))
@@ -327,6 +380,20 @@ def _describe(e: Event) -> str | None:  # noqa: C901 - one branch per record typ
         action = "joined" if i == 8001 else "left"
         ssid = d.get("SSID")
         return f"This computer {action} " + (f"the Wi-Fi network '{ssid}'" if ssid else "a Wi-Fi network")
+    if p == DEFENDER_PROVIDER:
+        return _describe_defender(e)
+    if p == "MsiInstaller":
+        name = d.get("Data0") or "a program"
+        if _int(d.get("Data3")):
+            return f"{name} couldn't be {'installed' if i == 1033 else 'removed'}"
+        return f"{name} was {'installed' if i == 1033 else 'removed'}"
+    if p == APPX_PROVIDER:
+        return e.description.split(" (")[0]
+    if p == FIREWALL_PROVIDER:
+        return _describe_firewall(e)
+    if p == POWERSHELL_PROVIDER:
+        file = ntpath.basename(d.get("Path") or "")
+        return f"Windows saved a PowerShell script ({file})" if file else "Windows saved a PowerShell script"
     if p == "Microsoft-Windows-Sysmon":
         image = _exe(d.get("Image"))
         if i == 1:
@@ -344,6 +411,50 @@ def _describe(e: Event) -> str | None:  # noqa: C901 - one branch per record typ
         if i == 22:
             return f"{image} looked up {d.get('QueryName') or 'a network name'}"
     return None
+
+
+def _describe_defender(e: Event) -> str | None:
+    d, i = e.fields, e.event_id
+    if i in (1006, 1015, 1116, 1117, 1118, 1119):
+        file = threat_file(d)
+        what = f"{file} ({d.get('Threat Name') or 'no name given'})" if file else d.get("Threat Name") or "a file"
+        if i in (1118, 1119) or i == 1117 and _int(d.get("Error Code")):
+            return f"Virus protection couldn't finish dealing with {what}"
+        if i == 1117:
+            action = _int(d.get("Action ID"))
+            done = {1: "cleaned", 2: "put away", 3: "removed", 6: "was told to allow", 9: "left alone", 10: "blocked"}.get(
+                action, "acted on")
+            return f"Virus protection {done} {what}"
+        return f"Virus protection flagged {what}"
+    if i == 5007 and (setting := defender_setting(d)):
+        kind, _name, value, on = setting
+        if kind == "exclusion":
+            return f"Virus protection was told to {'skip' if on else 'check'} {value}{'' if on else ' again'}"
+        return f"A part of virus protection was turned {'off' if on else 'back on'}"
+    return {
+        1013: "Virus protection emptied its list of past detections",
+        5000: "Virus protection was turned on",
+        5001: "Virus protection was turned off",
+        5010: "Virus protection stopped checking for unwanted programs",
+        5012: "Virus protection stopped checking for viruses",
+        5013: "Windows stopped or ignored a change to virus protection",
+    }.get(i)
+
+
+def _describe_firewall(e: Event) -> str:
+    d, i = e.fields, e.event_id
+    networks = firewall_networks(d.get("Profiles"))
+    on = firewall_switch(i, d)
+    if on is not None:
+        return f"The firewall was turned {'on' if on else 'off'} for {networks}"
+    if i in (2003, 2082):
+        return f"A firewall setting changed for {networks}"
+    if i in (2032, 2060):
+        return "The firewall went back to its original settings"
+    if i in (2033, 2059):
+        return "A set of firewall rules was deleted"
+    verb = "added" if i in (2004, 2071, 2097) else "deleted" if i in (2006, 2052) else "changed"
+    return f"A firewall rule was {verb} for {firewall_rule_name(d)}"
 
 
 # --- what a record means and what it can't tell you ----------------------------------------------
@@ -388,6 +499,24 @@ def explain(event: Event) -> tuple[str, str]:
                 "Windows can set the time automatically. Times around the change may appear out of order.")
     if key in _MEANING:
         return _MEANING[key]
+    if event.provider == DEFENDER_PROVIDER:
+        if event.event_id in (1006, 1015, 1116, 1117, 1118, 1119):
+            return ("Windows' own virus protection flagged a file or an action, or dealt with one it had flagged.",
+                    "It can be wrong about a file. This doesn't show whether the file was opened first.")
+        return ("Windows' virus protection, or what it checks, was changed.",
+                "Updates and other security programs change this too. The event doesn't say who did it.")
+    if event.category == Category.SOFTWARE:
+        return ("A program or app was added, updated or removed.",
+                "Updates do this by themselves. Programs with their own installer may not appear at all.")
+    if event.provider == FIREWALL_PROVIDER:
+        return ("What the Windows firewall allows was changed.",
+                "Apps and Windows change this by themselves, often when something is installed.")
+    if event.category == Category.SCRIPT:
+        return ("Windows saved the text of a script because it contains commands worth a closer look.",
+                "Installers and tools use the same commands. It doesn't show who ran it or whether it did any harm.")
+    if event.channel == OBSERVER and event.event_id > 100:
+        return ("Marked writes this down about itself, so a gap in its records has a reason next to it.",
+                "It can't tell who was at the keyboard. Someone who can use your Windows account can still end Marked.")
     if event.channel == OBSERVER:
         return ("Marked noticed this itself, because it was open at the time.",
                 "It only knows about times when Marked was open. It can't tell who was at the keyboard.")
@@ -413,6 +542,9 @@ RULES = {
     "R006": "USB devices",
     "R007": "New background programs",
     "R008": "The computer turned off unexpectedly",
+    "R009": "Files flagged by virus protection",
+    "R010": "Virus protection or firewall turned down",
+    "R011": "Someone tried to close Marked, or it was cut off",
 }
 
 RULE_SENTENCES = {
@@ -421,10 +553,13 @@ RULE_SENTENCES = {
     "R002": "Tell me when someone signs in after {min_failures} failed tries within {window_minutes} minutes",
     "R003": "Tell me when Windows' activity history is cleared",
     "R004": "Tell me about sign-ins, programs, USB devices or new background programs while the computer was locked",
-    "R005": "Tell me when a program starts from Downloads, a temporary folder or another place anyone can write to",
+    "R005": "Tell me when a program starts from Downloads, the desktop, a temporary folder or a similar place",
     "R006": "Show USB devices, and treat ones seen in the first {startup_minutes} minutes after startup as already plugged in",
     "R007": "Tell me when a new background program is installed",
     "R008": "Tell me when the computer turned off without shutting down properly",
+    "R009": "Tell me when Windows' virus protection flags a file",
+    "R010": "Tell me when virus protection or the firewall is turned off, or told to skip something",
+    "R011": "Tell me when someone tries to close Marked without my Windows PIN, or when it is cut off",
 }
 
 _RULE_LIMITS = {
@@ -436,6 +571,10 @@ _RULE_LIMITS = {
     "R006": "Devices also show up when they wake up or reset. It doesn't prove someone plugged one in.",
     "R007": "Installers and updates add background programs all the time.",
     "R008": "A power cut, a flat battery or holding the power button can cause this too. The events alone don't identify the cause.",
+    "R009": "Virus protection can be wrong about a file. This doesn't show whether the file was opened first.",
+    "R010": "Another security program, an update or an installer can do this too. The events don't show who did it.",
+    "R011": "You can cause this too, by cancelling the Windows question, or with a crash or a power cut. "
+            "It doesn't show who was at the computer.",
 }
 
 _RULE_REVIEW = {
@@ -447,6 +586,9 @@ _RULE_REVIEW = {
     "R006": "Check whether the device names match things you own.",
     "R007": "Check that it belongs to software you installed.",
     "R008": None,
+    "R009": "Think about where the file came from, then open Protection history in Windows Security.",
+    "R010": "Check whether you or something you installed changed it. Windows Security shows how it is set now.",
+    "R011": "Check whether it was you. If not, look at what else happened around then, and lock Windows when you walk away.",
 }
 
 
@@ -462,7 +604,13 @@ _LOCKED_KINDS = {
     "authentication": "sign-in activity", "sign-in & lock": "sign-ins", "process": "programs starting",
     "device": "USB devices", "service": "new background programs", "audit log": "history being cleared",
     "network": "internet connections", "file": "files being created", "power & startup": "power changes",
+    "protection": "virus protection or firewall activity",
 }
+
+
+_MANY_NAMES = re.compile(r"(\d+) failed sign-in attempts across (\d+) account names$")
+_NO_NAME = re.compile(r"(\d+) failed sign-in attempts without a confirmed account$")
+_PERSONAL = re.compile(r"\d+ programs? ran from personal app folders or another drive$")
 
 
 def finding_title(f) -> str:  # noqa: C901 - one branch per rule
@@ -473,6 +621,10 @@ def finding_title(f) -> str:  # noqa: C901 - one branch per rule
         m = re.match(r"(\d+) failed sign-in attempts for (.+)$", t)
         if m:
             return f"{m.group(1)} failed attempts to sign in as {person(m.group(2))}"
+        if m := _MANY_NAMES.match(t):
+            return f"{m.group(1)} failed attempts to sign in, using {m.group(2)} different names"
+        if m := _NO_NAME.match(t):
+            return f"{m.group(1)} failed sign-in attempts with no clear account name"
     if f.rule_id == "R002":
         m = re.match(r"Successful sign-in for (.+) after (\d+) failed attempts$", t)
         if m:
@@ -487,6 +639,8 @@ def finding_title(f) -> str:  # noqa: C901 - one branch per rule
         m = re.match(r"(.+) ran from a user-writable folder$", t)
         if m:
             return f"{_exe(m.group(1))} was started from a folder users can write to"
+        if _PERSONAL.match(t):
+            return t
     if f.rule_id == "R006":
         m = re.match(r"(\d+) USB device record", t)
         count = int(m.group(1)) if m else n
@@ -499,6 +653,20 @@ def finding_title(f) -> str:  # noqa: C901 - one branch per rule
             return f"New background program: {m.group(1)}"
     if f.rule_id == "R008":
         return "The computer turned off without shutting down properly"
+    if f.rule_id == "R009":
+        m = re.match(r"Microsoft Defender detected (.+?)(?: \((\d+) times\))?$", t)
+        if m:
+            return "Virus protection flagged " + (f"{m.group(2)} items as {m.group(1)}" if m.group(2) else m.group(1))
+    if f.rule_id == "R010":
+        if m := re.match(r"Windows Firewall was off for (.+)$", t):
+            return f"The firewall was off for {m.group(1)}"
+        if m := re.match(r"Microsoft Defender was told to skip (.+)$", t):
+            return f"Virus protection was told to skip {m.group(1)}"
+        return "Virus protection was off for a while"
+    if f.rule_id == "R011":
+        if m := re.match(r"Quit Marked was tried (\d+) time", t):
+            return "Someone tried to close Marked" + ("" if m.group(1) == "1" else f" {m.group(1)} times")
+        return "Marked was cut off"
     return RULES.get(f.rule_id, t)
 
 
@@ -509,6 +677,17 @@ def finding_explanation(f) -> str:  # noqa: C901 - one branch per rule
     span = f"at {a}" if a == b else f"between {a} and {b}"
     t, x = f.title or "", f.explanation or ""
     if f.rule_id == "R001":
+        if m := _MANY_NAMES.match(t):
+            tried = re.search(r" between (.+?):\d\d and (.+?):\d\d\.", x)
+            when = f"between {tried.group(1)} and {tried.group(2)}" if tried else span
+            out = f"Windows rejected {_n(int(m.group(1)), 'sign-in')} for {m.group(2)} different account names {when}."
+            if entered := re.search(r"A sign-in for (.+) from the same address succeeded at (.+)\.$", x):
+                names = person(entered.group(1)) if "," not in entered.group(1) else entered.group(1)
+                out += f" Then a sign-in from the same address worked, for {names} at {entered.group(2)}."
+            return out
+        if m := _NO_NAME.match(t):
+            return (f"Windows rejected {_n(int(m.group(1)), 'sign-in')} {span}, but didn't clearly say for which account. "
+                    "It could be one account or several.")
         m = re.match(r"(\d+) failed sign-in attempts for (.+)$", t)
         who = person(m.group(2)) if m else "one account"
         return f"Windows rejected {_n(int(m.group(1)) if m else n, 'sign-in')} for {who} {span}."
@@ -533,11 +712,15 @@ def finding_explanation(f) -> str:  # noqa: C901 - one branch per rule
         if m:
             folder = ntpath.dirname(m.group(1))
             return f"It was started {_n(int(m.group(2)), 'time')} from {folder}, {span}."
+        if m := re.match(r"(.+) ran from AppData, ProgramData, a user folder or a drive other than", x):
+            return f"{m.group(1)} started {span} from folders that don't need administrator rights. Many normal apps live there."
         return f"A program was started from a folder anyone can write to, {span}."
     if f.rule_id == "R006":
+        devices = re.search(r" Devices: .+\.$", x)
+        named = re.sub(r"VID (\w+) / PID (\w+)", r"(ID \1:\2)", devices.group(0)) if devices else ""
         if "during startup" in t:
-            return "These were noticed just after Windows started. That usually means devices that were already plugged in."
-        return f"Windows noticed USB devices being set up, started or removed {span}."
+            return f"These were noticed just after Windows started. That usually means devices that were already plugged in.{named}"
+        return f"Windows noticed USB devices being set up, started or removed {span}.{named}"
     if f.rule_id == "R007":
         m = re.match(r"Windows recorded the installation of the service '(.+?)' (once|\d+ times)\.", x)
         if m:
@@ -546,14 +729,41 @@ def finding_explanation(f) -> str:  # noqa: C901 - one branch per rule
         return f"Windows recorded a new background program {span}."
     if f.rule_id == "R008":
         return f"Windows reported an unexpected shutdown {span}. Several events can describe the same shutdown."
+    if f.rule_id == "R009":
+        files = re.search(r"Files: (.+?)\. Last recorded", x)
+        last = re.search(r"Last recorded result: (.+)\.$", x)
+        result = last.group(1) if last else ""
+        for word, simple in (("quarantined", "put away where it can't run"), ("no action recorded", "nothing recorded yet")):
+            result = result.replace(word, simple)
+        return ((f"It flagged {files.group(1)} {span}." if files else f"This happened {span}.")
+                + (f" What it did about it: {result}." if result else ""))
+    if f.rule_id == "R010":
+        return x.replace("Exclusions added: ", "It no longer checks: ").replace(
+            "with no later record of it being turned on", "and Marked has no record of it coming back on")
+    if f.rule_id == "R011":
+        if t.startswith("Quit"):
+            return f"Windows did not confirm who it was {span}. Marked declined to quit."
+        return x.replace("The Windows boot identifier was unchanged. ", "")
     return f"Marked noticed: {RULES.get(f.rule_id, f.rule_name).lower()}, {span}."
 
 
 def finding_limits(f) -> str:
+    title = getattr(f, "title", "")
+    if _MANY_NAMES.match(title):
+        return ("A shared computer, an app or a network check can try many names too. "
+                "This doesn't show who or what made the attempts.")
+    if _PERSONAL.match(title):
+        return "This is a normal place for apps. Marked can't tell an app you want from one you don't."
     return _RULE_LIMITS.get(f.rule_id, "This shows what Windows recorded, not who did it.")
 
 
 def finding_review(f) -> str | None:
+    title = getattr(f, "title", "")
+    if _MANY_NAMES.match(title):
+        return ("Check whether you know the sign-in that worked. If you don't, change that password." if f.severity.rank >= 3
+                else "Check whether you know these account names.")
+    if _PERSONAL.match(title):
+        return "Check whether you recognise each program."
     return _RULE_REVIEW.get(f.rule_id)
 
 
@@ -587,6 +797,11 @@ def rule_name(rule_id: str, technical_name: str, simple: bool) -> str:
 # Rewrites of the sentences InvestigationService writes (and cases store), so saved cases read the same way.
 
 _SOURCE_NAMES = {
+    "Microsoft Defender log": "virus protection history",
+    "Windows Installer records": "installed programs",
+    "App package log": "installed apps",
+    "Windows Firewall log": "firewall changes",
+    "PowerShell script log": "PowerShell scripts",
     "Windows Wi-Fi connection history": "Wi-Fi records",
     "Windows Security log": "Windows sign-in records",
     "Windows System log": "Windows system records",
@@ -613,9 +828,9 @@ _REWRITES: list[tuple[str, str]] = [
     (r"^Session sign-in or reconnect records appear (\d+) times?\.$", r"Someone signed in or came back to a session \1 time(s)."),
     (r"^The computer entered sleep or Modern Standby (\d+) times?\.$", r"The computer went to sleep \1 time(s)."),
     (r"^Windows started (\d+) times?\.$", r"The computer started up \1 time(s)."),
-    (r"^(\d+) program starts? by user accounts were recorded\.$", r"Programs were started \1 time(s)."),
-    (r"^(\d+) USB device records? appear in this period\.$", r"USB devices show up \1 time(s) in this period."),
-    (r"^(\d+) findings? merit a closer look\. Each one lists the records behind it and what it cannot prove\.$",
+    (r"^(\d+) program starts? by user accounts (?:was|were) recorded\.$", r"Programs were started \1 time(s)."),
+    (r"^(\d+) USB device records? appears? in this period\.$", r"USB devices show up \1 time(s) in this period."),
+    (r"^(\d+) findings? merits? a closer look\. Each one lists the records behind it and what it cannot prove\.$",
      r"\1 finding(s) to review. Each one shows the events behind it and what it can't prove."),
     (r"^The rules produced informational findings only\.$", "The checks found activity listed below. None was marked as especially important."),
     (r"^No rule flagged anything in the available evidence\. That is not proof nothing happened; see the coverage notes\.$",
@@ -644,6 +859,11 @@ _REWRITES: list[tuple[str, str]] = [
     (r"^No program starts were found in the selected period\..*$",
      "No program starts appear here. Marked can't tell whether Windows was saving them."),
     (r"^The (.+?) could not be read just now\..*$", "__unreadable__"),
+    (r"^(\d+) software changes? appears? in this period, .+$", r"Programs or apps were added, updated or removed \1 time(s)."),
+    (r"^Some optional sources begin inside this period: (.+)\. Earlier activity in this period cannot be reviewed from them\.$",
+     "__late__"),
+    (r"^These sources currently hold no records: (.+)\.$", "__empty__"),
+    (r"^The (.+?) currently holds no records\.$", "__empty__"),
     (r"^No workstation lock records exist in the Security log.*$",
      "Windows may not be recording locks and unlocks. Marked's session tracking fills in while it's open."),
     (r"^No process creation records exist.*$",
@@ -658,6 +878,7 @@ _REWRITES: list[tuple[str, str]] = [
      "Marked can read this source now. Its earliest available event reaches the start of this period."),
     (r"^Records from an earlier collection with administrator rights are included\. Newer records need permission again\.$",
      "Includes events from an earlier check with administrator rights. Newer ones need your permission again."),
+    (r"^Turned off\. You can turn it on in Settings\.$", "Turned off. You can turn this on in Settings."),
     (r"^Optional\. Not installed on this computer\.$", "Optional. Not installed on this PC."),
     (r"^Not checked yet\. Run a collection first\.$", "Not checked yet. Check for new activity first."),
     (r"^The log is readable but currently holds no records\.$", "Readable, but Windows hasn't recorded anything here yet."),
@@ -703,6 +924,13 @@ def plain_text(sentence: str) -> str:
             return f"How complete is this picture: {coverage(m.group(1).capitalize()).lower()}."
         if repl == "__retains__":
             return f"Earliest available for {_plain_source(m.group(1))}: {m.group(2)}. Marked can't check earlier activity from that source."
+        if repl == "__late__":
+            starts = [part.rpartition(" from ") for part in m.group(1).split("; ")]
+            return ("Some histories start later than this period: "
+                    + "; ".join(f"{_plain_source(name)} from {first}" for name, _, first in starts)
+                    + ". Marked can't check earlier activity there.")
+        if repl == "__empty__":
+            return f"Nothing is saved in: {', '.join(_plain_source(name) for name in m.group(1).split(', '))}."
         if repl == "__unreadable__":
             return f"Marked couldn't read {_plain_source(m.group(1))} just now."
         out = re.sub(r"\b1 time\(s\)", "once", m.expand(repl)).replace("Of these, 1 were", "One of them was")

@@ -49,6 +49,18 @@ def format_local(dt: datetime, seconds: bool = True) -> str:
     return local.strftime("%d %b %Y  %H:%M:%S" if seconds else "%d %b %Y  %H:%M")
 
 
+def utc_offset(dt: datetime) -> str:
+    """The offset that applied at that instant, such as 'UTC+08:00'."""
+    text = dt.astimezone().strftime("%z")
+    return f"UTC{text[:3]}:{text[3:5]}"
+
+
+def format_period(start: datetime, end: datetime) -> str:
+    """Both ends as they are used. Seconds appear when leaving them out would hide something."""
+    seconds = any(t.astimezone().second or t.microsecond for t in (start, end))
+    return f"{format_local(start, seconds)} to {format_local(end, seconds)}"
+
+
 def format_local_time(dt: datetime) -> str:
     return dt.astimezone().strftime("%H:%M:%S")
 

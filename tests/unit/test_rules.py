@@ -48,7 +48,11 @@ def test_sign_in_rules_do_not_link_names_across_domains():
 
 def test_unknown_or_conflicting_identities_do_not_imply_the_same_account():
     for name in ("-", "", "unknown"):
-        assert not evaluate([failed(i, user=name) for i in range(5)] + [logon(6, user=name)])
+        # Reported, because twenty silent failures would hide an attempt, but never as one account's.
+        finding, = evaluate([failed(i, user=name) for i in range(5)] + [logon(6, user=name)])
+        assert finding.rule_id == "R001" and "without a confirmed account" in finding.title
+        assert "one account or several" in finding.limitations and "same account" not in finding.explanation
+        assert not evaluate([failed(i, user=name) for i in range(4)] + [logon(6, user=name)])
 
     def account(sid):
         return {"TargetUserName": "alex", "TargetDomainName": "FIXTURE", "LogonType": 2,

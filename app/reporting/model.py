@@ -17,6 +17,8 @@ LIMITATIONS = [
     "Timestamps come from the computer's clock. If the clock was wrong or changed, times will be wrong too.",
 ]
 
+MAX_TIMELINE_ROWS = 1500
+
 
 @dataclass(slots=True)
 class ReportData:
@@ -39,6 +41,7 @@ class ReportData:
     plain_summary: list[str] = field(default_factory=list)  # Simple mode only; printed at the top of the PDF
     scope_note: str = ""
     include_event_computers: bool = True  # Keep the preview choice even for direct CSV/JSON writers.
+    computers_left_out: bool = False  # set by privacy.leave_out_computers, which replaces the names everywhere
 
     def __post_init__(self) -> None:
         # Case sources share storage with selected visits. Only the coverage

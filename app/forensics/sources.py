@@ -16,6 +16,15 @@ PARTITION = "Microsoft-Windows-Partition/Diagnostic"
 SYSMON = "Microsoft-Windows-Sysmon/Operational"
 WLAN_PROVIDER = "Microsoft-Windows-WLAN-AutoConfig"
 WLAN = WLAN_PROVIDER + "/Operational"
+DEFENDER_PROVIDER = "Microsoft-Windows-Windows Defender"
+DEFENDER = DEFENDER_PROVIDER + "/Operational"
+APPLICATION = "Application"
+APPX_PROVIDER = "Microsoft-Windows-AppXDeployment-Server"
+APPX = "Microsoft-Windows-AppXDeploymentServer/Operational"
+FIREWALL_PROVIDER = "Microsoft-Windows-Windows Firewall With Advanced Security"
+FIREWALL = FIREWALL_PROVIDER + "/Firewall"
+POWERSHELL_PROVIDER = "Microsoft-Windows-PowerShell"
+POWERSHELL = POWERSHELL_PROVIDER + "/Operational"
 OBSERVER = "marked/SessionObserver"
 SECURITY_AUDITING = "Microsoft-Windows-Security-Auditing"
 
@@ -29,6 +38,7 @@ class EvidenceSource:
     requirement: str  # what is needed to read it
     guidance: str  # how to enable it if unavailable
     optional: bool = False
+    choice: str = ""  # the preference that must be on before Marked reads this source
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,8 +59,8 @@ EVIDENCE_SOURCES: tuple[EvidenceSource, ...] = (
         requirement="Administrator rights or membership of the local 'Event Log Readers' group. "
         "Lock/unlock needs the 'Audit Other Logon/Logoff Events' policy; process creation needs "
         "'Audit Process Creation'.",
-        guidance="Use Import Security log once to check current access. The optional reader is separate from this beta. "
-        "For ongoing access, ask an administrator about adding "
+        guidance="Import Security log once asks Windows for permission and reads the records of that moment. "
+        "For ongoing access, an administrator can add "
         "your account to the 'Event Log Readers' group (Computer Management > Local Users and Groups), "
         "then sign out and back in. Marked never changes audit policy itself.",
     ),
@@ -88,6 +98,55 @@ EVIDENCE_SOURCES: tuple[EvidenceSource, ...] = (
         guidance="Enabled by default on Windows 10 (1903+) and 11.",
     ),
     EvidenceSource(
+        key="defender",
+        name="Microsoft Defender log",
+        channel=DEFENDER,
+        covers="Detections and what Defender did about them, protection turned off or on, exclusions added or removed, "
+        "detection history removed. Defender's routine updates of its own settings are left out.",
+        requirement="Readable by standard users who are signed in at the computer.",
+        guidance="Another antivirus product usually switches Defender off. Its own detections are not in this log.",
+        optional=True,
+    ),
+    EvidenceSource(
+        key="installs",
+        name="Windows Installer records",
+        channel=APPLICATION,
+        covers="Programs installed or removed through Windows Installer (MSI), from the Application log.",
+        requirement="Readable by standard users.",
+        guidance="Many programs use their own setup and leave no record here.",
+        optional=True,
+    ),
+    EvidenceSource(
+        key="apps",
+        name="App package log",
+        channel=APPX,
+        covers="Microsoft Store and other packaged apps being added, updated, registered or removed.",
+        requirement="Readable by standard users.",
+        guidance="Enabled by default on Windows 10 and 11. Windows also updates its own apps here.",
+        optional=True,
+    ),
+    EvidenceSource(
+        key="firewall",
+        name="Windows Firewall log",
+        channel=FIREWALL,
+        covers="The firewall turned off or on, settings changed, and rules added, changed or deleted.",
+        requirement="Readable by standard users.",
+        guidance="Enabled by default. The log is small, so busy computers keep only recent changes.",
+        optional=True,
+    ),
+    EvidenceSource(
+        key="powershell",
+        name="PowerShell script log",
+        channel=POWERSHELL,
+        covers="Script text that Windows chose to record because it contains commands worth a closer look. "
+        "Scripts recorded only because full logging is on are left out.",
+        requirement="Readable by standard users.",
+        guidance="Turned off until you choose it in Settings, because script text can hold passwords and other private "
+        "information. When it is on, the text stays on this computer as part of the saved record.",
+        optional=True,
+        choice="read_scripts",
+    ),
+    EvidenceSource(
         key="wlan",
         name="Windows Wi-Fi connection history",
         channel=WLAN,
@@ -112,7 +171,8 @@ EVIDENCE_SOURCES: tuple[EvidenceSource, ...] = (
         key="observer",
         name="Marked session observer",
         channel=OBSERVER,
-        covers="Lock, unlock, sign-in and sign-out notifications that Windows delivers to Marked while it is running.",
+        covers="Lock, unlock, sign-in and sign-out notifications that Windows delivers to Marked while it is running. "
+               "Also when Marked itself was opened, quit, kept open or cut off.",
         requirement="Marked must be running (it can stay in the system tray).",
         guidance="Recorded only while Marked runs. It cannot see anything that happened while it was closed.",
     ),
@@ -139,6 +199,16 @@ SOURCE_SPECS: tuple[SourceSpec, ...] = (
                (21, 23, 24, 25)),
     SourceSpec("devices.pnp", "devices", PNP, "Microsoft-Windows-Kernel-PnP", (400, 410, 420)),
     SourceSpec("storage.partition", "storage", PARTITION, "Microsoft-Windows-Partition", (1006,)),
+    SourceSpec("defender.threats", "defender", DEFENDER, DEFENDER_PROVIDER, (1006, 1015, 1116, 1117, 1118, 1119)),
+    SourceSpec("defender.protection", "defender", DEFENDER, DEFENDER_PROVIDER,
+               (1013, 5000, 5001, 5007, 5010, 5012, 5013)),
+    SourceSpec("installs.msi", "installs", APPLICATION, "MsiInstaller", (1033, 1034)),
+    SourceSpec("apps.packages", "apps", APPX, APPX_PROVIDER, (400,)),
+    # Newer Windows 11 builds write 206x-209x in place of 2003-2033.
+    SourceSpec("firewall.settings", "firewall", FIREWALL, FIREWALL_PROVIDER, (2003, 2032, 2033, 2059, 2060, 2082)),
+    SourceSpec("firewall.rules", "firewall", FIREWALL, FIREWALL_PROVIDER,
+               (2004, 2005, 2006, 2052, 2071, 2073, 2097, 2099)),
+    SourceSpec("powershell.scripts", "powershell", POWERSHELL, POWERSHELL_PROVIDER, (4104,)),
     SourceSpec("sysmon.events", "sysmon", SYSMON, "Microsoft-Windows-Sysmon", (1, 3, 11, 22)),
     SourceSpec("wlan.connections", "wlan", WLAN, WLAN_PROVIDER, (8001, 8003)),
 )

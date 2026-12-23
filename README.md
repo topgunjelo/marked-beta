@@ -6,20 +6,30 @@ Say you locked your laptop and stepped away. When you get back, open Marked and 
 
 Marked turns those records into a short explanation you can check. **“Six failed sign-ins”** takes you straight to the six records behind it. If Marked couldn’t read sign-in history for that period, it shows the gap. That helps you tell the difference between an empty timeline and a missing source.
 
-## What's new in 0.2.0
+## Get it
 
-**While I was away** finds the most recent matching lock and unlock. Replay saved events and check what Windows couldn't show. Advanced users can save searches, compare periods and follow related accounts, programs or devices.
+1. [Download Marked](https://github.com/topgunjelo/marked-beta/releases) for Windows 11, 64-bit, and choose `marked-0.3.0-setup.exe`. It installs for your account only. No administrator and no sign-up.
+2. This beta has no paid publisher certificate, so Windows may show **Windows protected your PC**. [Check the file first](docs/INSTALL.md#2-check-the-file). A match does not verify the publisher. Stop if Windows blocks the file.
+3. Choose **Check this computer**, then **While I was away**.
 
-You can also enable a Windows viewing lock, check a report with a separate receipt and schedule encrypted copies of one saved case while Marked runs.
+**Want to see sign-ins?** Windows shows them only with an administrator's permission. Open **Settings → Check sign-in history**. Windows' own tool copies the records once, and Marked gets no extra rights.
 
-**Upgrading from 0.1.6?** Quit Marked from the tray first. Back up the entire closed data folder at %LOCALAPPDATA%\marked before opening the new version. The older beta can't reopen a migrated database. The portable ZIP uses the same profile by default.
+[Installing, updating, removing and solving problems](docs/INSTALL.md)
 
-## Try it in a few minutes
+## What's new in 0.3.0
 
-1. [Download the Windows 11 x64 beta](https://github.com/topgunjelo/marked-beta/releases/tag/v0.2.0-beta) and run `marked-0.2.0-setup.exe`. The beta installer is unsigned.
-2. Open **Overview → Check for new activity**. Leave **Start monitoring** on if you want Marked to keep checking while it runs.
-3. Go to **Investigate**. Pick **Last lock to unlock** if a recorded pair is available, or set the times yourself. Then click **Investigate**.
-4. Open the supporting events under a finding and check the coverage notes. Choose **Save as case** to keep the review and add your own notes, or **Create report** to share a copy.
+- A first check that needs one button, and answers that open exactly the finding you chose.
+- Sign-in history on an ordinary home computer, without extra software.
+- Microsoft Defender detections, installed programs and apps, firewall changes and USB dates.
+- Pending notes are saved on normal exit. Reports handle longer text and more writing systems.
+- Quit asks for Windows Hello when the viewing lock is on, and Marked shows when it was closed.
+- Help with F1, a clear message when something goes wrong, and a clean way to update and remove Marked.
+
+[Everything that changed](CHANGELOG.md)
+
+## Using it
+
+Go to **Investigate** and pick **Last lock to unlock**, or set the times yourself. Open the events under a finding and check the coverage notes. Choose **Save as case** to keep the review and add your own notes, or **Create report** to share a copy.
 
 Use **Timeline** if you already know what to look for. Filter by time, account, program, or activity type. In **Advanced**, you can compare two records side by side and inspect the original Windows data.
 
@@ -47,9 +57,9 @@ about a real machine (`scripts/screenshots.py --demo --narrow`).
   periods, an evidence coverage level (*Broad / Partial / Limited*, or in Simple mode *How complete is
   this picture: Good / Some gaps / Big gaps*), what the investigation cannot show, and rule findings with
   their supporting records.
-- **Rules**: eight documented, configurable rules (repeated failed sign-ins, sign-in after failures,
+- **Rules**: ten documented, configurable rules (repeated failed sign-ins, sign-in after failures,
   log cleared, activity while locked, programs run from user-writable folders, device activity, new
-  services, unexpected shutdowns). No confidence percentages.
+  services, unexpected shutdowns, Defender detections, protection turned down). No confidence percentages.
 - **Cases**: save investigations, write notes (autosaved, kept separate from evidence), attach records
   with per-record notes.
 - **Reports**: print-ready PDF, CSV and JSON with a `SHA256SUMS.txt` that is verified as it is written
@@ -61,13 +71,9 @@ about a real machine (`scripts/screenshots.py --demo --narrow`).
 - Light, dark and system appearance; a collapsible sidebar (`Ctrl+\`); first-run introduction;
   retention and deletion controls.
 
-## Install
+## Build from source
 
-Download version 0.2.0 from the [Windows beta release](https://github.com/topgunjelo/marked-beta/releases/tag/v0.2.0-beta). Quit any running copy from its tray menu, run `marked-0.2.0-setup.exe`, then open **Marked** from Start. Check the version under **Settings > About**. It installs
-for your Windows account only, so no administrator rights are needed. The build is not code-signed
-yet. Windows may show a SmartScreen warning. Verify the installer against the checksum supplied by your trusted distributor. For portable use, extract the entire ZIP and open `marked.exe` inside it.
-
-To build from source (see [docs/BUILD_AND_RELEASE.md](docs/BUILD_AND_RELEASE.md)):
+See [docs/BUILD_AND_RELEASE.md](docs/BUILD_AND_RELEASE.md).
 
 ```powershell
 py -3.14 -m venv .venv
@@ -84,13 +90,16 @@ Or run directly with `.\.venv\Scripts\python.exe -m app.main`. Builds are not co
 |---|---|---|
 | Startup, shutdown, sleep, wake, crashes, service installs, log clears (System) | ✓ | ✓ |
 | Session sign-in/out, disconnect/reconnect | ✓ | ✓ |
-| USB devices (PnP, partition, USBSTOR registry) | ✓ | ✓ |
+| USB devices (PnP, partition, USBSTOR registry with first and latest dates) | ✓ | ✓ |
+| Defender detections, protection and firewall changes, installed programs and apps, and PowerShell scripts if you turn them on | ✓ | ✓ |
 | Lock/unlock while Marked runs (session observer) | ✓ | ✓ |
-| Successful/failed sign-ins, lock/unlock history, process creation (Security) | — | ✓ (lock/unlock and process creation also need audit policy) |
+| Successful/failed sign-ins, lock/unlock history, process creation (Security) | Once, each time you allow it | ✓ (lock/unlock and process creation also need audit policy) |
 | Sysmon process, network, file and DNS records | — | ✓ if Sysmon is installed |
 
 Marked never changes audit policy or installs Sysmon. *Settings > Evidence sources* explains each
-requirement. A one-time Security import tries the current account first. When needed it asks Windows to start the optional administrator-installed Marked Security Reader. Install that separate component only on a test machine approved for the privileged-reader trial.
+requirement. **Check sign-in history** tries your current access first. If Windows refuses, its own event log tool
+(`wevtutil.exe`, signed by Microsoft) asks for permission and copies the records of that moment. Marked reads the copy and
+deletes it. No part of Marked runs as administrator.
 Details: [docs/EVIDENCE_SOURCES.md](docs/EVIDENCE_SOURCES.md).
 
 ## Reviewing and preserving a period
@@ -121,8 +130,8 @@ Results and performance figures are in [docs/TESTING.md](docs/TESTING.md).
 
 ## Privacy
 
-Local only. No network code, telemetry or hidden monitoring, and no keystrokes, screens, audio or
-passwords are captured. The database is not encrypted by Marked; use BitLocker for protection at
+Local only. No network code, telemetry or hidden monitoring, and no keystrokes, screens or audio are
+captured. Windows' own records can hold a command line, and PowerShell scripts are read only if you turn that on. The database is not encrypted by Marked; use BitLocker for protection at
 rest. See [docs/PRIVACY.md](docs/PRIVACY.md) and [docs/SECURITY.md](docs/SECURITY.md). Marked has no accounts; [docs/ACCOUNTS.md](docs/ACCOUNTS.md) explains why, and what optional sign-in would look like if backup were ever needed.
 
 ## Known limitations
@@ -130,8 +139,8 @@ rest. See [docs/PRIVACY.md](docs/PRIVACY.md) and [docs/SECURITY.md](docs/SECURIT
 - Windows only keeps what its logs keep. Logs roll over, and missing records never prove that nothing
   happened. Marked says this wherever it matters.
 - Security, lock/unlock audit and Sysmon parsing was written against documented schemas but has only
-  been exercised with fixtures and the access-denied path. See the verification table in
-  EVIDENCE_SOURCES.md.
+  been exercised with fixtures. See the verification table in EVIDENCE_SOURCES.md.
+- Tested on one Windows 11 computer. Windows 10 is accepted by the installer and has not been tested.
 - Readable event channels can wake the collector. The interval check (default 60 seconds) catches missed notifications.
 - Builds (installer and portable ZIP) are not code-signed.
 - Marked is not antivirus software and cannot show that a computer has not been compromised.

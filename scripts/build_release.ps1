@@ -49,6 +49,10 @@ try {
 }
 
 $Dist = Join-Path $Work 'dist\marked'
+# Editable installation metadata can disclose the source checkout and account name.
+if (Get-ChildItem -LiteralPath $Dist -Recurse -File -Filter direct_url.json) {
+    throw 'Local installation metadata found in the package. Do not distribute.'
+}
 $PayloadVersion = (Get-Item -LiteralPath (Join-Path $Dist 'marked.exe')).VersionInfo.ProductVersion
 if ($PayloadVersion -ne $Version) { throw "Payload version mismatch: $PayloadVersion" }
 Copy-Item -LiteralPath (Join-Path $Root 'LICENSE') -Destination (Join-Path $Dist 'LICENSE.txt')
@@ -66,12 +70,13 @@ if ($IncludeSecurityReader) {
     if ($LASTEXITCODE) { throw 'Optional native reader build failed' }
     Copy-Item -LiteralPath (Join-Path $ReaderWork 'marked-security-reader-setup.exe') -Destination $Out
 }
+Copy-Item -LiteralPath (Join-Path $Root 'packaging\READ ME FIRST.txt') -Destination $Dist  # only the portable copy needs it
 $Zip = Join-Path $Out "marked-$Version-portable-win64.zip"
 Compress-Archive -Path $Dist -DestinationPath $Zip -CompressionLevel Optimal
 
 $Assets = Get-ChildItem $Out -File | Where-Object { $_.Extension -in '.exe', '.zip', '.csv', '.txt' }
 $Sums = $Assets | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name }
-Set-Content -Path (Join-Path $Out 'SHA256SUMS.txt') -Value $Sums -Encoding ascii
+[IO.File]::WriteAllText((Join-Path $Out 'SHA256SUMS.txt'), ($Sums -join "`n") + "`n")  # line ends that sha256sum reads too
 if ((Resolve-Path -LiteralPath $Work).Path -ne (Join-Path $Out "build")) { throw "Unexpected build directory" }
 Remove-Item -LiteralPath $Work -Recurse -Force
 Get-ChildItem $Out -File | Select-Object Name, @{n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } }

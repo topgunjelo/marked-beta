@@ -12,11 +12,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from app.core.text import storable
 from app.core.timeutil import from_utc_iso, to_utc_iso, utc_now
 from app.models.event import Event
 from app.models.finding import Finding
 from app.models.source import SourceState, SourceStatus
-from app.storage.search import index_present
+from app.storage import search
+from app.storage.upgrade_copy import database_of, drop_copy
 
 log = logging.getLogger(__name__)
 
@@ -102,27 +104,11 @@ class EventFilter:
             else:
                 clauses.append("event_uid IN (SELECT value FROM json_each(?))")
                 params.append(json.dumps(list(self.uids)))
-        text = self.text.strip()
-        if text:
-            if text.isascii() and text.isdigit() and len(text) <= 18:
-                clauses.append("(event_id = ? OR description LIKE ? ESCAPE '\\')")
-                params.extend([int(text), _like(text)])
-            else:
-                pattern = _like(text)
-                alternatives = [a for a in dict.fromkeys(self.text_alternatives) if a.strip()]
-                clauses.append(
-                    "(description LIKE ? ESCAPE '\\' OR account LIKE ? ESCAPE '\\' "
-                    "OR process_name LIKE ? ESCAPE '\\' OR provider LIKE ? ESCAPE '\\'"
-                    + " OR description LIKE ? ESCAPE '\\'" * len(alternatives) + ")"
-                )
-                params.extend([pattern] * 4)
-                params.extend(_like(a) for a in alternatives)
+        if text := search.clean(self.text):
+            clause, values = search.matching(text, self.text_alternatives)
+            clauses.append(clause)
+            params.extend(values)
         return (" WHERE " + " AND ".join(clauses)) if clauses else "", params
-
-
-def _like(text: str) -> str:
-    escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return f"%{escaped}%"
 
 
 @dataclass(slots=True)
@@ -191,20 +177,12 @@ class Repository:
 
     def _where(self, flt: EventFilter) -> tuple[str, list]:
         where, params = flt.where()
-        text = flt.text.strip()
-        terms = [text, *flt.text_alternatives]
-        if any(len(term) < 3 or not term.isascii() or "\x00" in term for term in terms):
+        text = search.clean(flt.text)
+        narrowed = search.candidates(text, flt.text_alternatives) if text else None
+        if narrowed is None or not search.index_present(self.conn):
             return where, params
-        if not index_present(self.conn):
-            return where, params
-        phrases = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
-        candidates = "SELECT rowid FROM event_search(?)"
-        params.append(phrases)
-        if text.isdigit() and len(text) <= 18:
-            candidates += " UNION SELECT id FROM events WHERE event_id=?"
-            params.append(int(text))
-        # The original predicates still decide case sensitivity, aliases and literal wildcard matches.
-        return where + f" AND id IN ({candidates})", params
+        sql, values = narrowed
+        return where + f" AND id IN ({sql})", [*params, *values]
 
     # --- events ---------------------------------------------------------------------------------
 
@@ -351,6 +329,16 @@ class Repository:
             "SELECT MIN(timestamp_utc), MAX(timestamp_utc) FROM events WHERE restored_only=0").fetchone()
         return (from_utc_iso(row[0]) if row[0] else None, from_utc_iso(row[1]) if row[1] else None)
 
+    def event_span(self, uids: Sequence[str]) -> tuple[datetime, datetime] | None:
+        """First and last time among these saved events."""
+        found = []
+        for i in range(0, len(uids), 500):
+            part = list(uids[i : i + 500])
+            found += [t for t in self.conn.execute(
+                "SELECT MIN(timestamp_utc), MAX(timestamp_utc) FROM events WHERE event_uid IN "
+                f"({','.join('?' * len(part))})", part).fetchone() if t]
+        return (from_utc_iso(min(found)), from_utc_iso(max(found))) if found else None
+
     def purge_events_before(self, cutoff: datetime) -> int:
         """Retention: delete old events that no case references and nobody bookmarked.
 
@@ -414,8 +402,14 @@ class Repository:
             self.conn.execute(f"DELETE FROM source_observations WHERE {_OBSERVATION_NOT_IN_CASE} AND observed_utc<=?", (until,))
             self.record_action("delete_history", "completed")
             self.set_setting(SCRUB_PENDING, "vacuum")
+        self._drop_upgrade_copy()
         self.scrub(vacuum=True)
         return cur.rowcount
+
+    def _drop_upgrade_copy(self) -> None:
+        """What its owner deletes must not live on in the copy kept from before an update."""
+        if path := database_of(self.conn):
+            drop_copy(path)
 
     def scrub(self, vacuum: bool = False) -> bool:
         """Make deletions final on disk. Returns True when nothing deleted can remain in the files.
@@ -464,6 +458,10 @@ class Repository:
             "INSERT INTO observer_spans(start_utc,end_utc,provenance,boot_id,last_tick) VALUES(?,?,'wts',?,?)",
             (stamp, stamp, boot_id, tick)
         ).lastrowid
+
+    def last_tracked(self) -> datetime | None:
+        row = self.conn.execute("SELECT max(end_utc) FROM observer_spans WHERE provenance='wts'").fetchone()
+        return from_utc_iso(row[0]) if row[0] else None
 
     @property
     def tracking_span_id(self) -> int | None:
@@ -604,7 +602,7 @@ class Repository:
             self.conn.execute(
                 "INSERT INTO cases (case_id, title, created_at, updated_at, investigation_start, investigation_end, "
                 "summary, findings_json, evidence_sources_json, coverage_gaps_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (case_id, title.strip() or "Untitled case", now, now,
+                (case_id, storable(title.strip()) or "Untitled case", now, now,
                  to_utc_iso(start) if start else None, to_utc_iso(end) if end else None, summary,
                  json.dumps([f.to_dict() for f in findings]), json.dumps(list(evidence_sources)), json.dumps(list(coverage_gaps))),
             )
@@ -632,6 +630,8 @@ class Repository:
                 key, value = key + "_json", json.dumps(list(value))
             elif key in ("investigation_start", "investigation_end") and value is not None:
                 value = to_utc_iso(value)
+            if isinstance(value, str):
+                value = storable(value)
             sets.append(f"{key} = ?")
             params.append(value)
         sets.append("updated_at = ?")
@@ -665,6 +665,7 @@ class Repository:
                                        for prefix in ("timeline_view", "recovery_copy")))
                 self.mark_scrub_pending()
         if removed:
+            self._drop_upgrade_copy()
             self.scrub()
         return removed
 
@@ -743,7 +744,8 @@ class Repository:
         )}
 
     def set_case_event_note(self, case_id: str, uid: str, note: str) -> None:
-        self.conn.execute("UPDATE case_events SET note = ? WHERE case_id = ? AND event_uid = ?", (note, case_id, uid))
+        self.conn.execute("UPDATE case_events SET note = ? WHERE case_id = ? AND event_uid = ?",
+                          (storable(note), case_id, uid))
         self.update_case(case_id)
         self.mark_scrub_pending()
 

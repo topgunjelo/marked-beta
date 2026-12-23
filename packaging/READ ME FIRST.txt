@@ -1,0 +1,20 @@
+MARKED, PORTABLE COPY
+
+1. Extract the whole ZIP first. Marked does not start from inside it.
+2. Open the folder "marked", then open marked.exe.
+
+Windows may say "Windows protected your PC", because this beta has no paid publisher
+certificate. Compare the ZIP with SHA256SUMS.txt on the page you downloaded it from.
+A matching checksum does not verify the publisher. Stop if it differs or Windows blocks
+the file. Do not turn off Windows protection.
+
+Your history is kept in your Windows profile, not in this folder. An installed copy uses
+the same history. Quit one copy before you open the other: right-click its icon beside
+the clock and choose Quit Marked.
+
+If this copy is set to open at sign-in, turn that setting off before moving or deleting it.
+To remove Marked, quit it and delete this folder. To delete the history as well, first
+open Settings in Marked and choose Delete collected history and Delete all cases, or
+delete the folder %LOCALAPPDATA%\marked afterwards.
+
+Press F1 in Marked for help.

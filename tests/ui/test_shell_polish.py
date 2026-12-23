@@ -15,10 +15,11 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 from app.storage.db import open_database
 from app.ui.components.brand import MonogramButton, Wordmark
+from app.ui.components.intro import WRITE_MS, Reveal
 from app.ui.components.widgets import app_icon
 from app.ui.context import AppContext
 from app.ui.fonts import load_fonts
-from app.ui.startup import FADE_MS, SLOW_HINT_MS, Startup, saved_theme
+from app.ui.startup import SLOW_HINT_MS, Startup, saved_theme
 from app.ui.theme import DARK, LIGHT, ThemeManager, reduced_motion
 from tests.fixtures import logon
 
@@ -69,7 +70,7 @@ def test_collapsed_rail_keeps_navigation_and_content_reclaims_space(window, qtbo
     qtbot.wait(50)
     sb = window.sidebar
     assert sb.collapsed and sb.width() == sb.COLLAPSED_WIDTH
-    assert set(visible_controls(window)) == {sb.monogram, *sb.nav.values()}
+    assert set(visible_controls(window)) == {sb.monogram, *sb.nav.values(), sb.help_btn}
     assert not sb.wordmark.isVisible() and all(b.icon_only for b in sb.nav.values())
     assert sb.monogram.accessibleName() == "Expand sidebar"
     assert window.pages.width() >= pages_before + sb.EXPANDED_WIDTH - sb.COLLAPSED_WIDTH - 2
@@ -324,7 +325,7 @@ def test_fast_startup_goes_straight_to_the_window(qapp, qtbot, db_path, startup_
     qtbot.waitUntil(lambda: s.window is not None, timeout=3000)
     elapsed = (time.perf_counter() - t0) * 1000
     assert not s.splash.isVisible() and s.window.isVisible()
-    assert elapsed < SLOW_HINT_MS  # no fixed wait for the animation
+    assert elapsed < WRITE_MS + 400  # the last stroke is the only thing it may wait for
     assert not s.splash.status.isVisible()
 
 
@@ -332,13 +333,13 @@ def test_slow_startup_explains_the_wait_and_switches_when_ready(qapp, qtbot, db_
     finished = {}
 
     def slow(_path):
-        time.sleep((SLOW_HINT_MS + 500) / 1000)
+        time.sleep((WRITE_MS + SLOW_HINT_MS + 500) / 1000)
         finished["at"] = time.perf_counter()
 
     s = make_startup(qapp, db_path, prepare=slow)
     s.start()
-    qtbot.waitUntil(lambda: s.splash.status.isVisible(), timeout=SLOW_HINT_MS + 400)
-    assert "Preparing" in s.splash.status.text()
+    qtbot.waitUntil(lambda: s.splash.status.isVisible(), timeout=WRITE_MS + SLOW_HINT_MS + 400)
+    assert "Preparing" in s.splash.status.text() and s.splash.is_written
     qtbot.waitUntil(lambda: s.window is not None, timeout=5000)
     assert (time.perf_counter() - finished["at"]) < 0.5  # switches as soon as preparation ends
     assert not s.splash.isVisible()
@@ -388,23 +389,12 @@ def test_quit_from_the_error_screen(qapp, qtbot, db_path, startup_env, monkeypat
     assert quits == [1] and not s.splash.isVisible()
 
 
-def test_logo_fades_in_with_the_entrance_curve(qapp, qtbot, db_path, startup_env):
-    s = make_startup(qapp, db_path, prepare=lambda p: time.sleep(0.6))
-    s.start()
-    assert s.splash.fade.duration() == FADE_MS and 200 <= FADE_MS <= 300
-    assert s.splash.opacity.opacity() < 1.0
-    qtbot.waitUntil(lambda: s.splash.opacity.opacity() == 1.0, timeout=2000)
-    curve = s.splash.fade.easingCurve()
-    assert curve.valueForProgress(0.25) > 0.6  # strong ease-out: most of the change happens early
-    qtbot.waitUntil(lambda: s.window is not None, timeout=3000)
-
-
-def test_reduced_motion_shows_the_logo_without_a_fade(qapp, qtbot, db_path, startup_env):
+def test_reduced_motion_shows_the_finished_logo_and_never_animates(qapp, qtbot, db_path, startup_env):
     s = make_startup(qapp, db_path, prepare=lambda p: time.sleep(0.3), reduced=True)
     s.start()
-    assert s.splash.opacity.opacity() == 1.0
-    assert s.splash.fade.state() != s.splash.fade.State.Running
+    assert s.splash.is_written and s.splash.writing.state() == s.splash.writing.State.Stopped
     qtbot.waitUntil(lambda: s.window is not None, timeout=3000)
+    assert not s.window.findChildren(Reveal)
 
 
 def test_reduced_motion_setting_can_be_overridden(monkeypatch):

@@ -6,7 +6,6 @@ from importlib.metadata import distribution, version
 from pathlib import Path
 import sys
 
-from PyInstaller.utils.hooks import copy_metadata
 from PyInstaller.utils.win32 import versioninfo as vi
 
 ROOT = Path(SPECPATH).parent  # noqa: F821 - provided by PyInstaller
@@ -41,7 +40,7 @@ def notices():
 a = Analysis(  # noqa: F821
     [str(ROOT / "packaging" / "launcher.py")],
     pathex=[str(ROOT)],
-    datas=[(str(ROOT / "app" / "ui" / "assets"), "app/ui/assets"), *copy_metadata("marked"), *notices()],
+    datas=[(str(ROOT / "app" / "ui" / "assets"), "app/ui/assets"), *notices()],
     hiddenimports=["win32timezone", "win32com.shell.shell", "win32com.shell.shellcon"],
     excludes=["tkinter", "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets", "PySide6.QtQml",
               "PySide6.QtQuick", "PySide6.Qt3DCore", "PySide6.QtMultimedia", "PySide6.QtPdf"],

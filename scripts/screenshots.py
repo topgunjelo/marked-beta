@@ -20,6 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # nothing appears on the screen of whoever runs this
 
 
 def _use_demo_data(repo):
@@ -204,9 +205,9 @@ def main() -> int:
         dlg.show()
         settle(0.4)
         dlg.grab().save(str(args.out / f"{mode}-onboarding-1.png"))
-        dlg._go(2)
+        dlg.more.click()
         settle(1.5)
-        dlg.grab().save(str(args.out / f"{mode}-onboarding-3.png"))
+        dlg.grab().save(str(args.out / f"{mode}-onboarding-2.png"))
         dlg.close()
         print("saved onboarding", mode)
     w.quit()

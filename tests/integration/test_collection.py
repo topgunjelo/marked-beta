@@ -9,6 +9,7 @@ from app.core.timeutil import parse_system_time, utc_now
 from app.forensics.collectors import eventlog
 from app.forensics.collectors.eventlog import EventLogUnavailable
 from app.forensics.parsers.event_xml import parse_event_xml
+from app.forensics.sources import EVIDENCE_SOURCES
 from app.models.source import SourceState
 from app.services.collection import CollectionService
 from app.services.investigation import InvestigationService
@@ -96,7 +97,9 @@ def test_first_collection_respects_lookback_and_reports_unavailable_sources(repo
     log.add("System", "Microsoft-Windows-Kernel-Power", 42, now - timedelta(days=1), {})
     result = service(log, repo, lookback_days=30).collect()
     assert result.inserted == 2  # the 60-day-old record is outside the initial import
-    assert set(result.unavailable) == {"security", "sysmon", "wlan"}
+    # This computer has only a System log. Every other source is named instead of being skipped in silence.
+    assert set(result.unavailable) == {s.key for s in EVIDENCE_SOURCES} - {"system", "sessions", "devices", "storage", "observer",
+                                                                              "powershell"}  # off until chosen
     assert repo.source_state("security") == SourceState.ACCESS_DENIED
     assert repo.source_state("sysmon") == SourceState.NOT_INSTALLED
     assert repo.source_state("system") == SourceState.AVAILABLE

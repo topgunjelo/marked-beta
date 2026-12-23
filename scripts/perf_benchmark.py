@@ -20,6 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 os.environ.setdefault("MARKED_DATA_DIR", tempfile.mkdtemp(prefix="marked-perf-"))
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # nothing may appear on the screen of whoever runs this
 
 
 def build(n: int):

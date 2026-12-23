@@ -28,7 +28,8 @@ CHANNEL_OF = {
 
 
 def event_xml(provider: str, event_id: int, record_id: int, when: datetime, data: dict | None = None,
-              channel: str | None = None, user_data: dict | None = None, unnamed: list[str] | None = None) -> str:
+              channel: str | None = None, user_data: dict | None = None, unnamed: list[str] | None = None,
+              level: int = 0, user: str | None = None) -> str:
     channel = channel or CHANNEL_OF.get(provider, "System")
     stamp = when.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f") + "0Z"
     if data is not None or unnamed is not None:
@@ -42,9 +43,10 @@ def event_xml(provider: str, event_id: int, record_id: int, when: datetime, data
         body = ""
     return (
         '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System>'
-        f'<Provider Name="{provider}"/><EventID>{event_id}</EventID><Level>0</Level>'
+        f'<Provider Name="{provider}"/><EventID>{event_id}</EventID><Level>{level}</Level>'
         f'<TimeCreated SystemTime="{stamp}"/><EventRecordID>{record_id}</EventRecordID>'
         f'<Execution ProcessID="4" ThreadID="8"/><Channel>{channel}</Channel><Computer>{FIXTURE_COMPUTER}</Computer>'
+        + (f'<Security UserID="{user}"/>' if user else "") +
         f"</System>{body}</Event>"
     )
 

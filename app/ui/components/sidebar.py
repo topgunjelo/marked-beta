@@ -83,8 +83,8 @@ class NavButton(_FocusRingMixin, QAbstractButton):
             p.drawRoundedRect(r, 7, 7)
         if self.focus_ring_visible:
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(QColor(t.focus), 1))
-            p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 7, 7)
+            p.setPen(QPen(QColor(t.focus), 2))
+            p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 6, 6)
         ink = t.text if (active or hover) else t.text2
         under = t.selected if active else (t.hover if hover else t.bg)
         if self.icon_name:
@@ -205,6 +205,9 @@ class Sidebar(QWidget):
         lay.addSpacing(6)
         for key, text, icon_name, shortcut in footer_pages:
             lay.addWidget(self._add_nav(key, text, icon_name, shortcut))
+        self.help_btn = NavButton("help", "Help", "help", "F1")  # opens a window, so it is never the current page
+        self.help_btn.setCheckable(False)
+        lay.addWidget(self.help_btn)
         self._apply()
 
     def set_recent_cases(self, cases: list[tuple[str, str]]) -> None:
@@ -216,7 +219,23 @@ class Sidebar(QWidget):
             b.setAccessibleName(f"{title} ({cid})" if cid else "")
             b.setToolTip(literal_auto_text(b.accessibleName()))
             b.setVisible(bool(cid))
-        self.recent.setVisible(bool(cases) and not self.collapsed)
+        self._fit_recent()
+
+    def _fit_recent(self) -> None:
+        """The shortcuts to cases give way on a low window. They must never be squeezed into the navigation."""
+        wanted = bool(self.recent_buttons[0].case_id) and not self.collapsed
+        needed = self.layout_column.minimumSize().height()
+        if self.recent.isHidden():
+            needed += self.recent.sizeHint().height() + self.layout_column.spacing()
+        self.recent.setVisible(wanted and (not self.isVisible() or needed <= self.height()))
+
+    def showEvent(self, e) -> None:  # noqa: N802 - Qt override
+        super().showEvent(e)
+        self._fit_recent()
+
+    def resizeEvent(self, e) -> None:  # noqa: N802 - Qt override
+        super().resizeEvent(e)
+        self._fit_recent()
 
     def _add_nav(self, key: str, text: str, icon_name: str, shortcut: str) -> NavButton:
         b = NavButton(key, text, icon_name, shortcut)
@@ -258,10 +277,10 @@ class Sidebar(QWidget):
 
     def _apply(self) -> None:
         self.header.setVisible(not self.collapsed)
-        self.recent.setVisible(not self.collapsed and bool(self.recent_buttons[0].case_id))
+        self._fit_recent()
         self.monogram.setVisible(self.collapsed)
         self.status_block.setVisible(not self.collapsed)
-        for button in self.nav.values():
+        for button in (*self.nav.values(), self.help_btn):
             button.icon_only = self.collapsed
             button.updateGeometry()
             button.update()

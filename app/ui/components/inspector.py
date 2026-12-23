@@ -23,6 +23,15 @@ from app.ui.context import AppContext
 from app.ui.dialogs.add_to_case import AddToCaseDialog
 from app.ui.theme import repolish
 
+LONG_VALUE = 1500
+
+
+def _shortened(value: str) -> str:
+    """A script can fill hundreds of lines. The original data below keeps all of it."""
+    if len(value) <= LONG_VALUE:
+        return value
+    return f"{value[:LONG_VALUE]}\n… {len(value) - LONG_VALUE:,} more characters. The full text is under Original event data."
+
 
 def compare_source_fields(event: Event) -> tuple[bool, str]:
     """Check fields copied directly from XML. Resolved account names can change over time."""
@@ -291,7 +300,7 @@ class Inspector(QWidget):
             self.integrity.style().polish(self.integrity)
         else:
             self.integrity.setText("")
-        self._fill(self.fields_grid, sorted(e.fields.items()) or [("", "No parsed fields.")])
+        self._fill(self.fields_grid, [(k, _shortened(v)) for k, v in sorted(e.fields.items())] or [("", "No parsed fields.")])
         self.raw.setPlainText(pretty_raw(e.raw_event))
 
     def _fill(self, grid: QGridLayout, rows) -> None:

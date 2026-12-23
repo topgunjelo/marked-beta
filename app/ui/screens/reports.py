@@ -19,7 +19,15 @@ from PySide6.QtWidgets import (
 
 from app.core.timeutil import format_local, from_utc_iso
 from app.reporting.exports import verify_manifest, verify_receipt, write_receipt
-from app.ui.components.widgets import PageHeader, button, column_page, label, literal_auto_text, panel
+from app.ui.components.widgets import (
+    PageHeader,
+    button,
+    choose_row,
+    column_page,
+    label,
+    literal_auto_text,
+    panel,
+)
 from app.ui.context import AppContext
 from app.ui.dialogs.report_dialog import ReportForm, open_folder
 from app.ui.fonts import mono_font
@@ -120,7 +128,7 @@ class ReportsScreen(QWidget):
         self.reload()
         for row in range(self.table.rowCount()):
             if self.table.item(row, 2).text() == output.report_id:
-                self.table.selectRow(row)
+                choose_row(self.table, row)
                 break
 
     def reload(self) -> None:

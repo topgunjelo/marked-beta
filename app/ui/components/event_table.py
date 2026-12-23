@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QRect, Qt, Signal
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QTableView
+from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QStyle, QStyledItemDelegate, QTableView
 
+from app.core.text import visible
 from app.core.timeutil import format_local
 from app.forensics import plain_language as plain
 from app.models.event import Event
@@ -51,10 +52,10 @@ class EventListModel(QAbstractTableModel):
 
     def description(self, e: Event) -> str:
         if not self.simple:
-            return e.description
+            return visible(e.description)
         text = self._plain.get(e.event_uid)
         if text is None:
-            text = self._plain[e.event_uid] = plain.describe(e)
+            text = self._plain[e.event_uid] = visible(plain.describe(e))
         return text
 
     def set_tokens(self, t: Tokens) -> None:
@@ -100,10 +101,10 @@ class EventListModel(QAbstractTableModel):
                 return plain.category_label(e.category, self.simple)
             if col == DESC:
                 note = self.notes.get(e.event_uid)
-                return self.description(e) + (f"   — {note}" if note else "")
+                return self.description(e) + (f"   — {visible(note)}" if note else "")
             if col == ID_COL:
                 return str(e.event_id)
-            return plain.source_label(e, self.simple)
+            return visible(plain.source_label(e, self.simple))
         if role == Qt.ItemDataRole.DecorationRole and col == DESC:
             return self._icon(e.severity.value)
         if role == Qt.ItemDataRole.FontRole and col in (0, 3):
@@ -185,6 +186,16 @@ class PagedEventModel(EventListModel):
             self.refresh()
 
 
+class _FirstColumn(QStyledItemDelegate):
+    """A selected row also carries a bar at its start. The fill alone is too faint to tell on some screens."""
+
+    def paint(self, p, option, index) -> None:
+        super().paint(p, option, index)
+        if option.state & QStyle.StateFlag.State_Selected:
+            r = option.rect
+            p.fillRect(QRect(r.left(), r.top(), 3, r.height() - 1), QColor(index.model().tokens.text))
+
+
 class EventTable(QTableView):
     event_selected = Signal(object)  # Event | None
 
@@ -209,10 +220,10 @@ class EventTable(QTableView):
             h.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
         h.setSectionResizeMode(DESC, QHeaderView.ResizeMode.Stretch)
         h.setMinimumSectionSize(48)
-        self.setColumnWidth(0, 158)
-        self.setColumnWidth(1, 112)
-        self.setColumnWidth(3, 54)
-        self.setColumnWidth(4, 180)
+        self._widths = {0: 158, 1: 112, ID_COL: 54, 4: 180}
+        for col, width in self._widths.items():
+            self.setColumnWidth(col, width)
+        self.setItemDelegateForColumn(0, _FirstColumn(self))
         self.compact = compact
         if sortable:
             self.setSortingEnabled(True)
@@ -226,25 +237,34 @@ class EventTable(QTableView):
         self.selectionModel().currentRowChanged.connect(self._current_changed)
         self.setAccessibleName("Evidence records")
 
-    NARROW = 560  # below this list width the Type and Source columns are hidden (the inspector shows both)
+    # What happened comes first. Source, then Type, then the ID give way to it. The inspector shows all three.
+    READABLE = 300
+    READABLE_WITHOUT_ID = 170
 
     def resizeEvent(self, e) -> None:  # noqa: N802 - Qt override
         super().resizeEvent(e)
         self._fit_columns()
 
     def _fit_columns(self) -> None:
-        if not self.compact:
-            narrow = self.model().simple and self.viewport().width() < self.NARROW
-            if self.isColumnHidden(1) != narrow:
-                self.setColumnHidden(1, narrow)
-                self.setColumnHidden(4, narrow)
+        room = self.viewport().width() - self._widths[0]
+        with_id = not self.model().simple and room - self._widths[ID_COL] >= self.READABLE_WITHOUT_ID
+        if self.isColumnHidden(ID_COL) == with_id:
+            self.setColumnHidden(ID_COL, not with_id)
+        if self.compact:
+            return
+        spare = room - self.READABLE - (self._widths[ID_COL] if with_id else 0)
+        for col in (1, 4):
+            shown = spare >= self._widths[col]
+            if self.isColumnHidden(col) == shown:
+                self.setColumnHidden(col, not shown)
+            spare -= self._widths[col]
 
     def set_simple(self, simple: bool) -> None:
         """Simple mode hides the event ID column (search by ID still works) and uses plain wording."""
         self.model().set_simple(simple)
-        self.setColumnHidden(ID_COL, simple)
+        self._widths[1] = 184 if simple else 112  # plain type names are longer
+        self.setColumnWidth(1, self._widths[1])
         self._fit_columns()
-        self.setColumnWidth(1, 168 if simple else 112)  # plain type names are longer
         self.setAccessibleName("Activity" if simple else "Evidence records")
 
     def _keep_time_sort(self, column: int, order) -> None:

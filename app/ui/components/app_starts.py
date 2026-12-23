@@ -7,11 +7,12 @@ from pathlib import PureWindowsPath
 
 from PySide6.QtWidgets import QComboBox, QVBoxLayout, QWidget
 
+from app.core.text import visible
 from app.core.timeutil import format_local
 from app.forensics.sources import SECURITY, SECURITY_AUDITING, SYSMON
 from app.models.event import Event
 from app.services.investigation import InvestigationResult
-from app.ui.components.widgets import button, label
+from app.ui.components.widgets import ChoiceBox, button, label
 
 
 def is_start(event: Event) -> bool:
@@ -60,12 +61,12 @@ class AppStarts(QWidget):
             details.addWidget(label("No app-start records were reviewed. Security process auditing or Sysmon "
                                     "process logging may be unavailable.", "secondary", wrap=True))
         else:
-            picker = QComboBox()
+            picker = ChoiceBox()
             picker.setAccessibleName("App start groups")
             picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
             keys = list(groups)
             for path, account, logon, session, computer in keys:
-                picker.addItem(f"{PureWindowsPath(path).name} · {account} · {path} · {logon} / {session} · {computer}")
+                picker.addItem(visible(f"{PureWindowsPath(path).name} · {account} · {path} · {logon} / {session} · {computer}"))
             details.addWidget(picker)
             summary = label("", "body", wrap=True, selectable=True)
             details.addWidget(summary)

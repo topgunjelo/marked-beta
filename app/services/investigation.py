@@ -67,6 +67,21 @@ def _plural(n: int, word: str, plural: str | None = None) -> str:
     return f"{n} {word if n == 1 else (plural or word + 's')}"
 
 
+@dataclass(slots=True, frozen=True)
+class AwayPeriod:
+    kind: str  # "locked" | "asleep" | "off"
+    start: datetime
+    end: datetime
+    source: str
+
+    def overlaps(self, other: AwayPeriod) -> bool:
+        return self.start < other.end and other.start < self.end
+
+
+SHORTEST_LOCK = timedelta(minutes=1)
+SHORTEST_SLEEP = timedelta(minutes=10)
+
+
 class InvestigationService:
     def __init__(self, repo: Repository, rule_config: dict | None = None):
         self.repo = repo
@@ -74,6 +89,33 @@ class InvestigationService:
 
     def last_recorded_lock(self) -> tuple[Event, Event] | None:
         """Find the newest completed pair among recent saved session boundaries from each source."""
+        return max(self._lock_pairs(newest_only=True), key=lambda pair: pair[1].timestamp, default=None)
+
+    def away_periods(self, limit: int = 6) -> list[AwayPeriod]:
+        """Recent times this computer was locked, asleep or off, newest first, for a person to choose from.
+
+        A computer that slept while it was locked was away once, not twice. Short pauses are left out:
+        Windows often sleeps and wakes for a moment on its own.
+        """
+        locks: list[AwayPeriod] = []
+        for before, after in sorted(self._lock_pairs(), key=lambda pair: pair[0].channel != SECURITY):
+            period = AwayPeriod("locked", before.timestamp, after.timestamp, before.source)
+            if period.end - period.start >= SHORTEST_LOCK and not any(period.overlaps(other) for other in locks):
+                locks.append(period)
+        power = {("Microsoft-Windows-Kernel-Power", n) for n in (42, 107, 506, 507)}
+        general = "Microsoft-Windows-Kernel-General"
+        events = [e for e in self.repo.load_events(
+            EventFilter(channels={"System"}, event_ids=(12, 13, 42, 107, 506, 507)), limit=512, newest=True)
+            if (e.provider, e.event_id) in power or e.provider == general and e.event_id in (12, 13)]
+        events.sort(key=lambda e: e.timestamp)
+        found = [AwayPeriod("asleep", iv.start, iv.end, iv.source) for iv in standby_intervals(events)
+                 if iv.start and iv.end and not any(e.provider == general and iv.start < e.timestamp < iv.end for e in events)]
+        found += [AwayPeriod("off", a.timestamp, b.timestamp, a.source) for a, b in pairwise(
+            e for e in events if e.provider == general) if (a.event_id, b.event_id) == (13, 12)]
+        found = [p for p in found if p.end - p.start >= SHORTEST_SLEEP and not any(p.overlaps(lock) for lock in locks)]
+        return sorted([*locks, *found], key=lambda p: p.end, reverse=True)[:limit]
+
+    def _lock_pairs(self, *, newest_only: bool = False) -> list[tuple[Event, Event]]:
         pairs = []
         with self.repo.read_snapshot():
             sources = (
@@ -103,8 +145,9 @@ class InvestigationService:
                         if boots or (before.event_uid, after.event_uid) not in valid:
                             continue
                         pairs.append((before, after))
-                        break
-        return max(pairs, key=lambda pair: pair[1].timestamp, default=None)
+                        if newest_only:
+                            break
+        return pairs
 
     def investigate_period(self, start: datetime, end: datetime,
                            collector: CollectionService | None = None) -> InvestigationResult:
@@ -116,7 +159,7 @@ class InvestigationService:
         gaps.extend(collected.errors)
         gaps.extend(collected.notes)
         if collected.malformed:
-            gaps.append(f"{collected.malformed:,} matching records could not be interpreted during collection.")
+            gaps.append(f"{collected.malformed:,} matching record{'' if collected.malformed == 1 else 's'} could not be interpreted during collection.")
         if gaps:
             return self.investigate(start, end, collection_gaps=gaps)
         return self.investigate(start, end)
@@ -176,6 +219,8 @@ class InvestigationService:
         core_full = True
         security_partial = bool(per_channel.get(SECURITY))
         observer_share = 0.0
+        late: list[tuple[str, str]] = []  # optional sources that begin inside the period
+        empty: list[str] = []
 
         for src in EVIDENCE_SOURCES:
             count = per_channel.get(src.channel, 0)
@@ -210,8 +255,10 @@ class InvestigationService:
             if state == SourceState.AVAILABLE:
                 if oldest and oldest > start:
                     note = f"The earliest record still available in this log is from {format_local(oldest, seconds=False)}."
-                    gaps.append(f"The {src.name} only retains records from {format_local(oldest, seconds=False)}. "
-                                "Earlier activity in this period cannot be reviewed from it.")
+                    if src.optional:
+                        late.append((src.name, format_local(oldest, seconds=False)))
+                    else:
+                        gaps.append(_retains(src.name, format_local(oldest, seconds=False)))
                 elif oldest:
                     note = note or "Readable now. The oldest retained record predates or matches the start of this period."
                 else:
@@ -233,11 +280,20 @@ class InvestigationService:
             elif state in (SourceState.ERROR, SourceState.NOT_INSTALLED):
                 gaps.append(f"The {src.name} could not be read for this period. {note}".strip())
             elif state == SourceState.EMPTY:
-                gaps.append(f"The {src.name} currently holds no records.")
+                empty.append(src.name)
             if src.channel in ranges:
                 first, last = ranges[src.channel]
                 note += f" Saved records in this period span {format_local(first)} to {format_local(last)}."
             lines.append(CoverageLine(src.key, src.name, state, note, count))
+
+        if len(late) == 1:
+            gaps.append(_retains(*late[0]))
+        elif late:
+            gaps.append("Some optional sources begin inside this period: "
+                        + "; ".join(f"{name} from {first}" for name, first in late)
+                        + ". Earlier activity in this period cannot be reviewed from them.")
+        gaps += [f"The {name} currently holds no records." for name in empty] if len(empty) < 3 else [
+            f"These sources currently hold no records: {', '.join(empty)}."]
 
         # Only use evidence in this review. A historical event elsewhere in the
         # database does not establish audit policy or coverage in this period.
@@ -272,6 +328,9 @@ class InvestigationService:
             "Programs started": status(programs + sysmon, "security", "sysmon")
                                 + (" · " + " and ".join(program_sources) if program_sources else ""),
             "USB and devices": status(devices, "devices", "storage"),
+            "Programs and apps installed": status(sum(e.category == Category.SOFTWARE for e in events), "installs", "apps"),
+            "Virus protection and firewall": status(
+                sum(e.category == Category.PROTECTION for e in events), "defender", "firewall"),
         }
         if by_key["security"].state == SourceState.AVAILABLE:
             if not signins:
@@ -310,7 +369,7 @@ class InvestigationService:
             lock_parts.append(f"{a} to {b}")
         if locked:
             out.append(f"The workstation was recorded as locked from {', '.join(lock_parts)}"
-                       + (f" and {len(locked) - 4} more time(s)" if len(locked) > 4 else "") + ".")
+                       + (f" and {_plural(len(locked) - 4, 'more time')}" if len(locked) > 4 else "") + ".")
         elif not lock_boundaries(events):
             out.append("No lock or unlock records are available for this period.")
 
@@ -333,14 +392,17 @@ class InvestigationService:
             out.append(f"Windows started {_plural(boots, 'time')}.")
         processes = sum(1 for e in events if e.category == Category.PROCESS and not e.background)
         if processes:
-            out.append(f"{_plural(processes, 'program start')} by user accounts were recorded.")
+            out.append(f"{_plural(processes, 'program start')} by user accounts {'was' if processes == 1 else 'were'} recorded.")
         devices = sum(1 for e in events if e.category == Category.DEVICE)
         if devices:
-            out.append(f"{_plural(devices, 'USB device record')} appear in this period.")
+            out.append(f"{_plural(devices, 'USB device record')} appear{'s' if devices == 1 else ''} in this period.")
+        software = sum(1 for e in events if e.category == Category.SOFTWARE and not e.background)
+        if software:
+            out.append(f"{_plural(software, 'software change')} appear{'s' if software == 1 else ''} in this period, such as an installation or a removal.")
 
         review = [f for f in findings if f.severity.rank >= 2]
         if review:
-            out.append(f"{_plural(len(review), 'finding')} merit a closer look. Each one lists the records behind it and what it cannot prove.")
+            out.append(f"{_plural(len(review), 'finding')} merit{'s' if len(review) == 1 else ''} a closer look. Each one lists the records behind it and what it cannot prove.")
         elif findings:
             out.append("The rules produced informational findings only.")
         else:
@@ -348,6 +410,11 @@ class InvestigationService:
                        "see the coverage notes.")
         out.append(f"Evidence coverage for this period: {level.lower()}.")
         return out
+
+
+def _retains(name: str, first: str) -> str:
+    return (f"The {name} only retains records from {first}. "
+            "Earlier activity in this period cannot be reviewed from it.")
 
 
 def _duration(td: timedelta) -> str:

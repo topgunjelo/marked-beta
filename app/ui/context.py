@@ -18,6 +18,7 @@ class AppContext(QObject):
     bookmarks_changed = Signal()
     navigate = Signal(str)  # page key
     investigate_range = Signal(object, object)  # start, end (aware datetimes)
+    investigate_finding = Signal(object)  # a Finding: open its own period and lead with it
     open_case = Signal(str)
     restore_case_view = Signal(str)
     status_message = Signal(str)

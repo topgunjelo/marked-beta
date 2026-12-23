@@ -7,6 +7,7 @@ from PySide6.QtGui import QShortcut
 from PySide6.QtWidgets import QApplication, QDialog, QStackedWidget, QToolTip, QVBoxLayout, QWidget
 from shiboken6 import isValid
 
+from app.forensics.collectors import session_observer
 from app.services import windows_verification
 from app.services.windows_verification import Verification
 from app.ui.components.widgets import button, label, panel
@@ -36,13 +37,28 @@ def _verify(ctx, owner, message):
         ctx._verifying = False
 
 
+def owner_agrees(ctx: AppContext, widget: QWidget, message: str) -> bool:
+    """With the viewing lock on, a setting that ends Marked's own records needs the owner too."""
+    if not ctx.prefs.get("view_lock_enabled"):
+        return True
+    guard = getattr(ctx, "view_lock", None)
+    generation = guard.generation if guard else 0
+    result = _verify(ctx, widget, message)
+    if result is Verification.VERIFIED and not (guard and (guard.locked or guard.generation != generation)):
+        return True
+    ctx.status_message.emit("The session changed. Try again." if result is Verification.VERIFIED else result.value)
+    return False
+
+
 def settings_panel(ctx: AppContext) -> QWidget:
     frame, layout = panel()
     layout.addWidget(label("Viewing lock", "section"))
     layout.addWidget(label(
         f"Ask Windows to verify you when Marked opens, returns from the tray or a Windows session changes, "
         f"and after {IDLE_MINUTES} minutes without activity in Marked. "
-        "This hides the window contents. Your local database and exported files stay unencrypted.",
+        "It also asks before Marked can be quit, and writes down each time somebody tried without you. "
+        "Task Manager can still end Marked, and then the gap is shown to you. "
+        "Your local database and exported files stay unencrypted.",
         "secondary", wrap=True))
     frame.toggle = button("")
     layout.addWidget(frame.toggle, 0, Qt.AlignmentFlag.AlignLeft)
@@ -112,7 +128,10 @@ class ViewLock(QObject):
         center = Qt.AlignmentFlag.AlignHCenter
         layout.addWidget(label("Marked is locked", "section"), 0, center)
         cover.notice = label("Verify your identity to continue.", "secondary", wrap=True)
+        cover.notice.setFixedWidth(420)  # a longer reason takes a second line instead of being cut
+        cover.notice.setAlignment(center)
         layout.addWidget(cover.notice, 0, center)
+        layout.addSpacing(8)
         cover.unlock_button = button("Unlock with Windows", primary=True)
         cover.unlock_button.clicked.connect(lambda: self.unlock(cover))
         layout.addWidget(cover.unlock_button, 0, center)
@@ -223,6 +242,42 @@ class ViewLock(QObject):
         if result is not Verification.VERIFIED:
             cover.notice.setText(result.value)
             cover.unlock_button.setFocus()
+            return
+        self.reveal()
+
+    def may_quit(self) -> bool:
+        """Quitting ends Marked's own records, so it needs the owner as much as looking inside does."""
+        if not self.enabled:
+            return True
+        if self.ctx._verifying:
+            return False  # the question is already on screen
+        self.window.bring_to_front()  # Windows asks over a window that can be seen
+        self.lock()
+        generation = self.generation
+        covers = [self.cover, *(entry[0] for entry in self.dialogs.values())]
+        for cover in covers:
+            cover.quit_button.setEnabled(False)
+        try:
+            result = _verify(self.ctx, QApplication.activeModalWidget() or self.window,
+                             "Quit Marked? It then stops recording when this computer is locked and unlocked.")
+        finally:
+            for cover in covers:
+                if isValid(cover):
+                    cover.quit_button.setEnabled(True)
+        if result is Verification.VERIFIED and generation == self.generation:
+            return True
+        if result is not Verification.VERIFIED and result is not Verification.BUSY:
+            self.ctx.repo.record_action("quit_marked", result.name.lower())
+            session_observer.note(self.ctx.repo, session_observer.QUIT_REFUSED, result=result.name.lower())
+            self.ctx.data_changed.emit()
+        reason = "The session changed. Please try again." if result is Verification.VERIFIED else result.value
+        for cover in covers:
+            if isValid(cover):
+                cover.notice.setText(f"Marked is still open. {reason}")
+        return False
+
+    def reveal(self):
+        if not self.locked:
             return
         self.locked = False
         self.stack.setCurrentWidget(self.workspace)

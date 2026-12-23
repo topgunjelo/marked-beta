@@ -329,7 +329,7 @@ def test_number_fields_size_from_font_metrics(window):
 AUDITED = {
     "Open data folder", "Open log folder", "Show the introduction again", "Details and permissions", "Investigate",
     "Change…", "Add selection to case…", "Edit note…", "Remove from case", "Show all events", "Copy details",
-    "Last hour", "Today", "Last 24 hours", "Last 7 days", "Back", "Quit", "Delete case…", "Stop", "Open folder",
+    "Last hour", "Today", "Last 24 hours", "Last 7 days", "Not now", "Quit", "Delete case…", "Stop", "Open folder",
     "Close", "Show technical details",
 }
 
@@ -390,6 +390,7 @@ def test_every_button_is_outlined_or_primary_with_cursor_focus_and_name(window, 
 def test_narrow_timeline_moves_filters_to_their_own_line(window, qtbot):
     tl = _timeline(window, qtbot)
     window.resize(880, 640)
+    tl.category.setCurrentIndex(tl.category.count() - 1)  # a long choice; the short defaults share the search line
     qtbot.wait(50)
     assert tl.filters_below.indexOf(tl.filters) >= 0
     for combo in (tl.period, tl.category, tl.severity, tl.source):

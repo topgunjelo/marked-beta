@@ -17,7 +17,7 @@ from app.forensics.chrome_history import Visit
 from app.models.event import Category, Event
 from app.services.guided_review import Gap, replay_limits
 from app.ui.components.inspector import Inspector
-from app.ui.components.widgets import button, label
+from app.ui.components.widgets import button, choose_row, label, open_size
 
 
 class ReplayModel(QAbstractListModel):
@@ -55,7 +55,7 @@ class ReplayDialog(QDialog):
     def __init__(self, parent, result, gaps, selected):
         super().__init__(parent)
         self.setWindowTitle("Replay recorded activity")
-        self.resize(980, 630)
+        open_size(self, 980, 630)
         layout = QVBoxLayout(self)
         layout.addWidget(label(replay_limits(result) + " Gaps appear at the start of the affected range. "
                                "Synced visits may come from another device.", "secondary", wrap=True))
@@ -113,7 +113,8 @@ class ReplayDialog(QDialog):
         uid = selected.event_uid if isinstance(selected, Event) else None
         pos = next((i for i, row in enumerate(self.model.rows)
                     if row is selected or (isinstance(row, Event) and uid == row.event_uid)), 0)
-        self.listing.setCurrentIndex(self.model.index(pos, 0))
+        if self.model.rows:
+            choose_row(self.listing, pos)
         self._inspect()
 
     def _inspect(self):

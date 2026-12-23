@@ -22,7 +22,7 @@ function Confirm-Artifact([string]$File, [string]$Digest, [string]$ExpectedVersi
 if ($VerifyOnly -and $DisposableAccount) { throw 'Specify only one validation mode.' }
 if ($VerifyOnly) {
     Confirm-Artifact $PreviousInstaller $PreviousSHA256 '0.1.6'
-    Confirm-Artifact $CandidateInstaller $CandidateSHA256 '0.2.0'
+    Confirm-Artifact $CandidateInstaller $CandidateSHA256 '0.3.0'
     Write-Output 'Both installer digests and product versions match. No installer was run.'
     return
 }
@@ -50,7 +50,7 @@ function Confirm-Version([string]$Expected) {
 }
 
 Confirm-Artifact $PreviousInstaller $PreviousSHA256 '0.1.6'
-Confirm-Artifact $CandidateInstaller $CandidateSHA256 '0.2.0'
+Confirm-Artifact $CandidateInstaller $CandidateSHA256 '0.3.0'
 Invoke-Setup $PreviousInstaller
 Confirm-Version '0.1.6'
 New-Item -ItemType Directory -Path $profileDir | Out-Null
@@ -58,11 +58,16 @@ $fixture = Join-Path $profileDir 'fixture-note.txt'
 $note = [guid]::NewGuid().ToString()
 Set-Content -LiteralPath $fixture -Value $note
 Invoke-Setup $CandidateInstaller
-Confirm-Version '0.2.0'
+Confirm-Version '0.3.0'
 Invoke-Setup $PreviousInstaller
 Confirm-Version '0.1.6'
 Invoke-Setup $CandidateInstaller
-Confirm-Version '0.2.0'
+Confirm-Version '0.3.0'
+function Get-InstalledFiles {
+    Get-ChildItem -LiteralPath $appDir -Recurse -File | Where-Object { $_.Name -notlike 'unins*' } |
+        ForEach-Object { '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName).Hash, $_.FullName.Substring($appDir.Length) } | Sort-Object
+}
+$afterUpgrade = Get-InstalledFiles
 function Test-Removal {
     Invoke-Setup (Join-Path $appDir 'unins000.exe')
     if ((Test-Path -LiteralPath $uninstallKey) -or (Test-Path -LiteralPath (Join-Path $appDir 'marked.exe'))) {
@@ -72,6 +77,8 @@ function Test-Removal {
 }
 Test-Removal
 Invoke-Setup $CandidateInstaller
-Confirm-Version '0.2.0'
+Confirm-Version '0.3.0'
+$difference = Compare-Object @($afterUpgrade) @(Get-InstalledFiles)
+if ($difference) { throw "An upgrade and a clean install differ: $($difference.InputObject -join ', ')" }
 Test-Removal
 Write-Output 'Installer upgrade, binary rollback, reinstall and uninstall preserved the fixture file.'

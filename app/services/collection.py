@@ -17,6 +17,7 @@ from app.forensics.parsers.event_xml import EventParseError, parse_event_xml
 from app.forensics.sources import EVIDENCE_SOURCES, OBSERVER, SOURCE_SPECS, SourceSpec
 from app.models.event import Event
 from app.models.source import SourceState, SourceStatus
+from app.services.preferences import Preferences
 from app.storage.repository import EvidenceConflict, Repository
 from app.storage.search import prepare_index
 
@@ -26,6 +27,13 @@ Reader = Callable[[str, str, int, bool], Iterable[str | eventlog.UnreadableRecor
 Prober = Callable[[str], tuple[SourceState, str, datetime | None]]
 
 BATCH = 500
+OFF_NOTE = "Turned off. You can turn it on in Settings."
+
+
+def turned_off(repo: Repository) -> set[str]:
+    """Keys of the sources Marked may read only after the owner asks for them, and has not been asked."""
+    prefs = Preferences(repo)
+    return {s.key for s in EVIDENCE_SOURCES if s.choice and not prefs.get(s.choice)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,8 +99,14 @@ class CollectionService:
 
     def probe_sources(self, start: datetime | None = None, end: datetime | None = None) -> dict[str, SourceStatus]:
         statuses: dict[str, SourceStatus] = {}
+        off = turned_off(self.repo)
         for src in EVIDENCE_SOURCES:
             if src.channel == OBSERVER:
+                continue
+            if src.key in off:
+                statuses[src.key] = SourceStatus(src.key, src.name, src.channel, SourceState.OFF, OFF_NOTE)
+                if not self.one_time_import:
+                    self.repo.save_source_status(statuses[src.key])
                 continue
             try:
                 state, detail, oldest = self.prober(src.channel)
@@ -130,6 +144,8 @@ class CollectionService:
         statuses = self.probe_sources(start, end)
         for spec in SOURCE_SPECS:
             status = statuses[spec.source_key]
+            if status.state == SourceState.OFF:
+                continue
             if status.state in (SourceState.ACCESS_DENIED, SourceState.NOT_INSTALLED, SourceState.ERROR):
                 result.unavailable[spec.source_key] = status.detail
                 continue
@@ -199,7 +215,7 @@ class CollectionService:
         finally:
             skipped = result.unreadable.get(spec.channel, 0) - unreadable + result.malformed - malformed
             if skipped:
-                observe("unreadable", f"{skipped:,} matching record(s) could not be read or interpreted.")
+                observe("unreadable", f"{skipped:,} matching record{'' if skipped == 1 else 's'} could not be read or interpreted.")
 
     def _log_was_reset(self, spec: SourceSpec, last_record: int, result: CollectionResult) -> bool:
         newest = next(iter(self.reader(spec.channel, "*", 1, True)), None)

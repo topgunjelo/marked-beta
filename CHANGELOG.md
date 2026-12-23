@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.3.0
+
+The database version rises to 7, so an older Marked cannot open it. Marked keeps one checked copy from before the update. The packages are not signed.
+
+**Quit protection and recording gaps**
+
+- With the viewing lock on, Quit asks for Windows verification: in the tray, in the window, on the lock screen and with Ctrl+Q. An open window locks before it asks. So does turning off session tracking or the start at sign-in.
+- Marked writes down each refused Quit, how it was closed, when it opened again, and when its tracking was turned off. The records appear in Timeline, Investigate, cases and reports. A new rule, R011, points to refused attempts and to a Marked that was cut off, for example with Task Manager.
+- Overview shows the last recorded interruption when available. A missing clean exit does not establish who stopped the app. R011 keeps accounts separate and treats the last check-in as an observation, not an exact stop time.
+- *Open Marked beside the clock when I sign in to Windows* is a new choice in Settings, off by default. Marked observes session changes only while running. A different portable copy cannot take over startup just by opening. Select the new location explicitly after moving it.
+
+**Installation and troubleshooting**
+
+- **Check sign-in history** works without extra software. Windows' own event log tool asks for permission and copies the records once. No part of Marked runs as administrator.
+- An unexpected error is shown once, with details that hold no names, folders or records. Help with F1 answers the usual questions and works offline.
+- Marked closes when an installer or Windows asks it to, unless notes cannot be saved. A second start says so when the first copy does not answer.
+- A damaged history can be set aside for a fresh start. The damaged file is kept.
+- The uninstaller waits until Marked is closed, asks whether to delete the saved history, and keeps it unless the answer is yes.
+- Reports go to the Documents folder that File Explorer shows, also when OneDrive moved it. Dates read the same in every Windows language. Windows fit small and scaled screens.
+
+**Findings and evidence**
+
+- A normal unlock is no longer reported as activity while locked. Repeated failures across many accounts, failures without a name, and programs in more folders are now reported. One crash is one finding, and separate events stay separate.
+- Each finding on Overview opens its own period, with its own answer and records first.
+- Five more Windows logs that a normal account can read: Microsoft Defender, installed programs, installed apps, the Windows Firewall and, only if you turn it on, PowerShell scripts. Two new rules, R009 and R010, use them.
+- USB history shows setup, arrival and removal dates when Windows supplies them.
+
+**Saving notes and exporting reports**
+
+- Marked tries to save pending case notes on normal exit and offers a choice if saving fails.
+- Long notes continue on the next page. Reports use Windows fonts for additional scripts and print codes for unsupported characters. Every time carries its UTC offset. The finished PDF is read back before it is called verified.
+- A name with a broken character no longer stops a whole check.
+- A computer name that you leave out of a report is replaced everywhere, not only in one column.
+
+**Easier to use**
+
+- First run is one screen and one button. Watching from now on is a separate question, asked once, after the first review.
+- Search finds paths, folders, devices, logon IDs, record numbers and fingerprints. An empty result says what was searched and which filter hides a match.
+- Text, outlines and the keyboard focus are visible on every surface in both themes. The smallest window shows what happened instead of cutting it off.
+- About names the version, the channel and the kind of copy. *See if there is a newer version* opens the release page in your browser after showing the address. Marked itself stays offline.
+- Updating removes program files of earlier versions. Saved history is not touched.
+
+**Opening**
+
+- New opening. Marked writes its own name, then the logo moves into the sidebar as the workspace appears. The window opens at its final place and fits smaller screens. Any key or click skips it, and Windows' reduced-motion setting turns it off.
+- The logo no longer stops in the middle of a stroke while Windows' fonts are read.
+- Shorter freeze while the window is built: styles are applied once, fonts load in the background, and the PDF library loads only when a PDF is made.
+- The close button works while Marked is preparing. A database upgrade that is already running finishes first.
+
 ## 0.2.0 · Windows beta
 
 Includes the protection work planned for 0.1.8. There was no separate public 0.1.8 release.

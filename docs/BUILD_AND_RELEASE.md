@@ -52,7 +52,7 @@ $python = 'C:\build\marked-env\Scripts\python.exe'
 & $python -m pip install -r packaging\windows-build.lock
 & $python -m pip install --no-build-isolation --no-deps -e .
 & $python -m pip check
-.\scripts\build_release.ps1 -Python $python -Out C:\build\marked-0.2.0
+.\scripts\build_release.ps1 -Python $python -Out C:\build\marked-0.3.0
 ```
 
 The script checks the installed package and compiled Windows product versions. It creates the per-user installer, portable ZIP, dependency inventory, native component hashes and a SHA-256 manifest. It does not sign or upload anything.
@@ -61,7 +61,7 @@ The packager uses the license texts supplied by the Python installation and pinn
 
 The separate Security Reader installer is excluded by default. Use `-IncludeSecurityReader` only for a controlled qualification build with the Visual Studio C++ x64 build tools and Windows SDK. Hold distribution until the privileged-reader checks in the handoff pass.
 
-The current harness checks the 0.1.6 to 0.2.0 executable upgrade. Testing a binary downgrade does not undo database migration. Both the installed and portable builds open the same profile by default. An upgraded schema 6 store cannot be opened by 0.1.6.
+The current harness checks the 0.1.6 to 0.3.0 executable upgrade. Testing a binary downgrade does not undo database migration. Both the installed and portable builds open the same profile by default. An upgraded schema 7 store cannot be opened by 0.1.6 or 0.2.0.
 
 For a rollback trial, take a disposable VM checkpoint before upgrading the application and database. Reverting the entire checkpoint returns both to their original versions. An older executable may deliberately reject a newer database schema. Keep an independent encrypted recovery copy before testing changes to an existing installation. Signing and publishing require the owner's release approval.
 
@@ -73,6 +73,18 @@ Set the variables below to the two setup file paths, their trusted digests, the 
 .\scripts\validate_installer.ps1 -VerifyOnly -PreviousInstaller $oldSetup -PreviousSHA256 $oldHash -CandidateInstaller $newSetup -CandidateSHA256 $newHash
 & $python -B -m scripts.validate_portable_upgrade $oldZip $newZip $newZipHash
 ```
+
+### Try the installer without touching Windows
+
+```powershell
+Expand-Archive C:\build\marked-0.3.0\marked-0.3.0-portable-win64.zip C:\build\unpacked
+& $python -B -m scripts.try_installer C:\build\unpacked\marked
+& $python -B -m scripts.try_package C:\build\marked-0.3.0\marked-0.3.0-portable-win64.zip
+```
+
+The first check compiles a trial copy of the same installer script. It has another identity, no shortcuts and no entry in Windows' list of apps, and it works in a temporary folder with made-up history. It installs, updates, refuses to remove an open program, and removes with both answers to the question about history. It does not replace the check below, which uses the real installer.
+
+The second check starts the packaged program with real windows on a desktop that is never shown. It checks the first start, a second start, closing by an installer, the start at sign-in, the record after being cut off, the log, and that no needed file comes from another program.
 
 ### Check installation on a disposable account
 
@@ -149,7 +161,7 @@ cannot do its job; that option does not apply.
 | | GitHub Releases (direct download) | Microsoft Store (MSIX) | Microsoft Store (EXE/MSI listing) |
 |---|---|---|---|
 | Publishing cost | Free | Free for individual developers who register through storedeveloper.microsoft.com [1] | Same account as MSIX |
-| Signing | Unsigned today. Users see SmartScreen's *Windows protected your PC* and must choose *More info > Run anyway*. | The Store re-signs the package; no certificate to buy [3] | You must sign the installer yourself with a CA-issued certificate; the Store does not re-sign EXE/MSI [3] |
+| Signing | Unsigned today. Windows may warn about or block the unsigned installer. | The Store re-signs the package; no certificate to buy [3] | You must sign the installer yourself with a CA-issued certificate; the Store does not re-sign EXE/MSI [3] |
 | Signing cost | Azure Artifact Signing $9.99/month (individuals: USA/Canada only) [2], or an OV certificate from a CA, typically $150–300/year [2] | None | Same as direct download |
 | Hosting | GitHub (free) | Microsoft | You host the installer at a stable URL [3] |
 | Updates | Users download new versions | Automatic through the Store | Your installer's job |

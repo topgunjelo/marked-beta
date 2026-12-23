@@ -14,7 +14,7 @@ app/
     parsers/event_xml.py    validated Event XML parsing
     normalization/          (provider, event id) -> category, severity, plain description
     correlation/timeline.py lock and standby intervals
-    rules/engine.py         eight documented rules
+    rules/engine.py         ten documented rules
     explanations.py         per-record meaning and limits for the inspector
   storage/db.py, repository.py   SQLite, migrations, all SQL
   services/                 collection, investigation, monitoring, reports, preferences, elevation
@@ -62,9 +62,16 @@ ignored by the unique constraint.
 
 ## Elevation
 
-marked always runs unelevated. *Collect once with administrator rights* starts `marked --collect-once
---db <path>` through `ShellExecuteEx(runas)`, which shows the normal UAC prompt. That child runs one
-collection pass and exits with code 0 (done), 2 (Security log still unreadable) or 1 (error).
+marked always runs unelevated. **Check sign-in history** first tries the current access. If Windows refuses,
+`services/elevation.py` starts Windows' own `wevtutil.exe epl Security` once through `ShellExecuteEx(runas)`, which shows
+the normal UAC prompt. It writes the chosen records to a private folder in the data folder. Marked reads that file like
+any other log and deletes it. The separately installed reader in `native/security_reader/` is still used when it is present.
+
+## Closing and opening
+
+`ui/view_lock.py` decides whether Quit is allowed. `WM_ENDSESSION`, from Windows or an installer, closes Marked without a
+question. `collectors/session_observer.py` keeps the setting `open_run` while Marked is open. If it is still there at the
+next start, the last run ended without Quit, and the last heartbeat gives the time.
 
 ## Schema (v2)
 

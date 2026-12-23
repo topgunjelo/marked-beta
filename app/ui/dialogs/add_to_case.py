@@ -5,7 +5,7 @@ from PySide6.QtWidgets import QComboBox, QDialog, QHBoxLayout, QLineEdit, QVBoxL
 
 from app.models.event import Event
 from app.storage.repository import Repository
-from app.ui.components.widgets import button, label, literal_auto_text
+from app.ui.components.widgets import ChoiceBox, button, label, literal_auto_text
 
 NEW = "__new__"
 
@@ -29,7 +29,7 @@ class AddToCaseDialog(QDialog):
                             "secondary", wrap=True))
         lay.addSpacing(4)
         lay.addWidget(label("Case", "caption"))
-        self.combo = QComboBox()
+        self.combo = ChoiceBox()
         self.combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo.setMinimumContentsLength(30)
         self.combo.setAccessibleName("Case")

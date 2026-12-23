@@ -25,6 +25,8 @@ _PATHS: dict[str, str] = {
     "reports": '<path d="M4 2.2h5l3 3v8.6H4z"/><path d="M9 2.2v3h3"/><path d="M6.2 8.6h3.6M6.2 11h3.6"/>',
     "settings": '<path d="M2.2 5h11.6M2.2 11h11.6"/><circle cx="5.8" cy="5" r="1.6" fill="{bg}"/>'
                 '<circle cx="10.2" cy="11" r="1.6" fill="{bg}"/>',
+    "help": '<circle cx="8" cy="8" r="5.8"/><path d="M6.3 6.4a1.75 1.75 0 1 1 2.6 1.55c-.6.33-.9.7-.9 1.35"/>'
+            '<path d="M8 11.3v.05"/>',
     "collapse": '<rect x="2.2" y="2.8" width="11.6" height="10.4" rx="1.6"/><path d="M6 2.8v10.4"/>'
                 '<path d="M11 6.4 9.4 8l1.6 1.6"/>',
 }

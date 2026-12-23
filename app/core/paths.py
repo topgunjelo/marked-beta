@@ -15,14 +15,16 @@ def resource_dir() -> Path:
     return Path(__file__).resolve().parent.parent / "ui" / "assets"
 
 
-def data_dir() -> Path:
-    """Per-user writable data directory (%LOCALAPPDATA%\\marked). Override with MARKED_DATA_DIR."""
+def data_location() -> Path:
     override = os.environ.get("MARKED_DATA_DIR")
     if override:
-        path = Path(override)
-    else:
-        root = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        path = Path(root) / "marked"
+        return Path(override)
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "marked"
+
+
+def data_dir() -> Path:
+    """Per-user writable data directory (%LOCALAPPDATA%\\marked). Override with MARKED_DATA_DIR."""
+    path = data_location()
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -37,6 +39,16 @@ def log_dir() -> Path:
     return path
 
 
+def _known_documents() -> str:
+    from win32com.shell import shell, shellcon
+
+    return shell.SHGetKnownFolderPath(shellcon.FOLDERID_Documents, 0, None)
+
+
 def reports_dir() -> Path:
-    path = Path.home() / "Documents" / "marked reports"
-    return path
+    """Inside the Documents folder that File Explorer shows. OneDrive and company policies move it."""
+    try:
+        documents = Path(_known_documents())
+    except Exception:  # noqa: BLE001 - no Windows, or a folder that is gone
+        documents = Path.home() / "Documents"
+    return documents / "marked reports"

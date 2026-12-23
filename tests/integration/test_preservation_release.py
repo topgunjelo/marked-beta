@@ -263,10 +263,10 @@ def test_reader_needs_consent_and_preserves_partial_import(repo, monkeypatch):
     monkeypatch.setattr(elevation, "_native_chunks", reader)
     assert not elevation.run_elevated_collection(repo)[0]
     assert not calls
-    assert elevation.run_elevated_collection(repo, allow_reader=True) == (False, "Reader interrupted")
+    assert elevation.run_elevated_collection(repo, way="reader") == (False, "Reader interrupted")
     receipt = repo.get_setting("last_admin_import")
     assert len(calls) == 1 and receipt["new_signins"] == 1 and receipt["partial"]
-    elevation.run_elevated_collection(repo, allow_reader=True)
+    elevation.run_elevated_collection(repo, way="reader")
     assert repo.get_setting("last_admin_import")["new_signins"] == 0
 
 

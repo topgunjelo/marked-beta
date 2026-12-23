@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 from app import __version__
+from app.core.notice import tell
 
 log = logging.getLogger("marked")
 
@@ -44,19 +45,33 @@ def collect_once(db_path: Path, import_id: str | None = None) -> int:
         repo.conn.close()
 
 
+def cannot_use_folder(exc: OSError, quiet: bool) -> int:
+    from app.core.paths import data_location
+
+    if not quiet:
+        tell("Marked cannot start", f"Marked cannot use the folder where it keeps its history.\n\n{data_location()}\n"
+             f"{exc.strerror or type(exc).__name__}\n\nCheck that the disk is not full and that you can open this "
+             "folder, then start Marked again. Nothing was changed.")
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="marked")
     parser.add_argument("--collect-once", action="store_true", help="collect once and exit")
     parser.add_argument("--import-id", help=argparse.SUPPRESS)
     parser.add_argument("--db", type=Path, help="database path (default: %%LOCALAPPDATA%%\\marked\\marked.db)")
+    parser.add_argument("--tray", action="store_true", help="open beside the clock, without a window")
     parser.add_argument("--version", action="version", version=f"Marked {__version__}")
     args = parser.parse_args(argv)
 
     from app.core.logging_setup import configure_logging
     from app.core.paths import default_db_path
 
-    configure_logging()
-    db_path = args.db or default_db_path()
+    try:
+        configure_logging()
+        db_path = args.db or default_db_path()
+    except OSError as exc:
+        return cannot_use_folder(exc, quiet=args.collect_once)
     log.info("marked %s starting (db=%s)", __version__, db_path)
 
     if args.collect_once:
@@ -67,16 +82,20 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QObject, Qt, Signal
     from PySide6.QtGui import QGuiApplication
-    from PySide6.QtNetwork import QLocalServer, QLocalSocket
     from PySide6.QtWidgets import QApplication
+
+    from app.core import problems
+    from app.core.language import use_english
+    from app.ui import single
 
     QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     if sys.platform == "win32":
         import ctypes
 
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("marked.desktop")
+    use_english()
     app = QApplication(sys.argv[:1])
     app.setApplicationName("marked")
     app.setApplicationDisplayName("Marked")
@@ -87,16 +106,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # single instance: a second launch brings the running window forward
     server_name = f"marked-{os.environ.get('USERNAME', 'user')}"
-    probe = QLocalSocket()
-    probe.connectToServer(server_name)
-    if probe.waitForConnected(300):
-        probe.write(b"show")
-        probe.flush()
-        probe.waitForBytesWritten(300)
+    running = single.running_copy(server_name, show=not args.tray)
+    if running is not None:
+        if not args.tray and (text := single.explain(running)):
+            tell("Marked is already open", text)
         return 0
-    QLocalServer.removeServer(server_name)
-    server = QLocalServer()
-    server.listen(server_name)
 
     from app.ui.fonts import load_fonts, ui_font
     from app.ui.startup import Startup
@@ -104,16 +118,23 @@ def main(argv: list[str] | None = None) -> int:
     load_fonts()
     app.setFont(ui_font(10))
 
-    # Splash first (themed, logo fades in), database preparation in the background, then the window.
-    startup = Startup(app, db_path)
+    # The canvas opens and the logo is written while the database is prepared, then the window takes over.
+    startup = Startup(app, db_path, hidden=args.tray)
+    server = single.listen(server_name, startup.bring_to_front)
+    single.mark_open()
 
-    def on_second_launch() -> None:
-        server.nextPendingConnection()
-        if startup.window is not None:
-            startup.window.bring_to_front()
-        else:
-            startup.splash.raise_()
-            startup.splash.activateWindow()
+    class Problems(QObject):
+        happened = Signal(str)  # an error can come from any thread, its message belongs to this one
+
+    def on_problem(details: str) -> None:
+        from app.ui.dialogs.help import show_problem
+
+        show_problem(app.activeWindow(), details)
+
+    bridge = Problems()
+    bridge.happened.connect(on_problem, Qt.ConnectionType.QueuedConnection)
+    problems.watch(bridge.happened.emit)
+    problems.keep_crash_trace()
 
     def on_ready(window) -> None:
         ctx = window.ctx
@@ -137,14 +158,20 @@ def main(argv: list[str] | None = None) -> int:
             from app.ui.dialogs.onboarding import OnboardingDialog
 
             OnboardingDialog(ctx, window).exec()
-        elif ctx.prefs.get("monitor_on_launch"):
+        elif ctx.prefs.get("monitor_on_launch") and ctx.monitor.state == "off":
             ctx.monitor.start()
 
-    server.newConnection.connect(on_second_launch)
+    def on_waiting(window) -> None:
+        window.keep_tray()
+        if window.ctx.prefs.get("onboarded") and window.ctx.prefs.get("monitor_on_launch"):
+            window.ctx.monitor.start()
+
     startup.ready.connect(on_ready)
+    startup.waiting.connect(on_waiting)
     startup.start()
 
     code = app.exec()
+    server.close()
     log.info("marked exiting (%s)", code)
     return code
 

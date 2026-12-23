@@ -18,7 +18,6 @@ from app.ui.context import AppContext
 from app.ui.dialogs.add_to_case import NEW, AddToCaseDialog
 from app.ui.dialogs.report_dialog import ReportDialog
 from app.ui.fonts import load_fonts
-from app.ui.screens.investigate import to_qdt
 from app.ui.theme import ThemeManager
 from tests.fixtures import BASE, failed, lock, logon, usb
 
@@ -274,8 +273,8 @@ def test_custom_period_reviews_collected_range_once(window, qtbot, monkeypatch, 
 
     monkeypatch.setattr("app.ui.dialogs.report_dialog.CollectionService.collect_range", collect_range)
     form.mode_period.setChecked(True)
-    form.start.setDateTime(to_qdt(BASE))
-    form.end.setDateTime(to_qdt(end))
+    form.start.set_moment(BASE)
+    form.end.set_moment(end)
     form.create_btn.click()
     qtbot.waitUntil(form.export_btn.isVisible)
     preview = form.preview.toPlainText()

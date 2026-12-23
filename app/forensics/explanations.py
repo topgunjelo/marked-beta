@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
-from app.forensics.sources import OBSERVER, WLAN_PROVIDER
+from app.forensics.sources import (
+    APPX_PROVIDER,
+    DEFENDER_PROVIDER,
+    FIREWALL_PROVIDER,
+    OBSERVER,
+    POWERSHELL_PROVIDER,
+    WLAN_PROVIDER,
+)
 from app.forensics.sources import SECURITY_AUDITING as SEC
 
 _EXPLAIN: dict[tuple[str, int], tuple[str, str]] = {
@@ -72,6 +79,46 @@ _EXPLAIN: dict[tuple[str, int], tuple[str, str]] = {
     ("Microsoft-Windows-Sysmon", 22): ("Sysmon recorded a DNS lookup.", "Depends on the Sysmon configuration in use."),
 }
 
+_DETECTION = (
+    "Microsoft Defender recorded a detection, or the action it took on one. Records of one detection share a Detection ID.",
+    "A detection can be a false positive, and it does not show whether the file ran first. Names beginning with %% are "
+    "Defender's own codes. The number beside each one gives the meaning.",
+)
+_PROTECTION = "Another antivirus product, an update, policy or an administrator can cause this. The record does not name who did it."
+_FIREWALL_RULES = (
+    "The Windows Firewall rule list changed. The record names the rule and the account and program that changed it.",
+    "Installers, packaged apps and Windows change rules routinely. A rule that allows connections does not prove that one was made.",
+)
+_EXPLAIN |= {
+    **{(DEFENDER_PROVIDER, i): _DETECTION for i in (1006, 1015, 1116, 1117, 1118, 1119)},
+    (DEFENDER_PROVIDER, 1013): ("Defender removed entries from its detection history.",
+                                "Defender does this on a schedule. The removed entries are not in this record."),
+    (DEFENDER_PROVIDER, 5000): ("Real-time protection was turned on.", _PROTECTION),
+    (DEFENDER_PROVIDER, 5001): ("Real-time protection was turned off.", _PROTECTION),
+    (DEFENDER_PROVIDER, 5007): (
+        "A Defender setting that decides what is checked was changed. The record holds the old and the new value.", _PROTECTION),
+    (DEFENDER_PROVIDER, 5010): ("Scanning for unwanted software was turned off.", _PROTECTION),
+    (DEFENDER_PROVIDER, 5012): ("Scanning for viruses was turned off.", _PROTECTION),
+    (DEFENDER_PROVIDER, 5013): ("Tamper Protection blocked or ignored a change to Defender's settings.",
+                                "Management tools and other security products can trigger this too."),
+    ("MsiInstaller", 1033): ("Windows Installer finished installing a product. Status 0 means success.",
+                             "Only MSI-based setups appear. Repairs and updates can write the same record."),
+    ("MsiInstaller", 1034): ("Windows Installer finished removing a product. Status 0 means success.",
+                             "Updates remove the old version first, so a removal is not always a person's choice."),
+    (APPX_PROVIDER, 400): ("Windows finished one step in adding, updating, registering or removing an app package.",
+                           "One installation has several steps. Windows and the Microsoft Store update apps without being asked."),
+    **{(FIREWALL_PROVIDER, i): _FIREWALL_RULES for i in (2004, 2005, 2006, 2052, 2071, 2073, 2097, 2099)},
+    **{(FIREWALL_PROVIDER, i): (
+        "A Windows Firewall setting changed for the named network types, or a whole set of rules was deleted or reset.",
+        "Another security product, policy or Windows itself can do this. The account does not show who was at the keyboard.",
+    ) for i in (2003, 2032, 2033, 2059, 2060, 2082)},
+    (POWERSHELL_PROVIDER, 4104): (
+        "Windows recorded the text of a PowerShell script because it contains commands from its list of suspicious terms.",
+        "Installers, developer tools and administrators use the same commands. Long scripts are split into parts. The text can "
+        "hold passwords or other private information. The record does not show what the script achieved.",
+    ),
+}
+
 _LSM = (
     "Windows' Local Session Manager recorded a change to a user session.",
     "Disconnect and reconnect also occur with fast user switching. 'LOCAL' means at this computer.",
@@ -81,12 +128,17 @@ _OBSERVER = (
     "was delivered.",
     "Only covers time when Marked was running. It does not record who was at the keyboard.",
 )
+_OWN = (
+    "Marked wrote this down about itself, so that a gap in its own records has a reason beside it.",
+    "It does not show who was at the keyboard. Anyone who can use this Windows account can end Marked in Task Manager "
+    "or change its database. When Marked stopped without Quit, the time is its last sign of life, up to a minute earlier.",
+)
 
 
 def explain(provider: str, event_id: int, channel: str = "") -> tuple[str, str]:
     """Return (what it means, its limits)."""
     if channel == OBSERVER:
-        return _OBSERVER
+        return _OWN if event_id > 100 else _OBSERVER
     if provider == "Microsoft-Windows-TerminalServices-LocalSessionManager":
         return _LSM
     return _EXPLAIN.get((provider, event_id), ("A Windows event record.", "No specific guidance is available for this record type."))

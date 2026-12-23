@@ -11,7 +11,9 @@ DEFAULTS: dict = {
     "detail_level": "simple",  # simple (plain language) | advanced (full technical detail)
     "onboarded": False,
     "monitor_on_launch": False,
+    "monitoring_asked": False,  # the offer to keep checking comes once, after the first review
     "session_tracking": True,
+    "read_scripts": False,  # script text can hold passwords, so the owner turns this on
     "monitor_interval_seconds": 60,
     "lookback_days": 30,
     "close_to_tray": True,

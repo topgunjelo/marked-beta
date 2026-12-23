@@ -69,17 +69,19 @@ class UnreadableRecord:
     channel: str
 
 
-def read_entries(channel: str, xpath: str, max_records: int, reverse: bool = False) -> Iterator[str | UnreadableRecord]:
-    """Keep an unreadable row in the stream so bounded queries and coverage count it."""
+def read_entries(channel: str, xpath: str, max_records: int, reverse: bool = False, *,
+                 file: bool = False) -> Iterator[str | UnreadableRecord]:
+    """Keep an unreadable row in the stream so bounded queries and coverage count it. With file, channel is the
+    path of a copy that Windows made."""
     if win32evtlog is None:
         raise EventLogUnavailable(SourceState.ERROR, "Windows Event Log is only available on Windows.")
-    flags = win32evtlog.EvtQueryChannelPath | (
+    flags = (win32evtlog.EvtQueryFilePath if file else win32evtlog.EvtQueryChannelPath) | (
         win32evtlog.EvtQueryReverseDirection if reverse else win32evtlog.EvtQueryForwardDirection
     )
     try:
         handle = win32evtlog.EvtQuery(channel, flags, xpath, None)
     except pywintypes.error as exc:
-        raise _classify(exc, channel) from exc
+        raise _classify(exc, "copied" if file else channel) from exc
     produced = 0
     while produced < max_records:
         try:

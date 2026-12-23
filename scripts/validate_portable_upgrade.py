@@ -97,7 +97,7 @@ def validate(previous: Path, candidate: Path, digest: str) -> None:
                 conn.backup(saved)
         run_build(old, profile, "0.1.6", 4)
         for _ in range(2):
-            run_build(new, profile, "0.2.0", 6)
+            run_build(new, profile, "0.3.0", 7)
             with closing(connect(db)) as conn:
                 repo = Repository(conn)
                 require(conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok", "Database integrity error")
@@ -134,7 +134,7 @@ def validate(previous: Path, candidate: Path, digest: str) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("previous", type=Path, help="Published 0.1.6 portable ZIP")
-    parser.add_argument("candidate", type=Path, help="Local 0.2.0 portable ZIP")
+    parser.add_argument("candidate", type=Path, help="Local 0.3.0 portable ZIP")
     parser.add_argument("sha256", help="Independently recorded candidate ZIP digest")
     args = parser.parse_args()
     validate(args.previous, args.candidate, args.sha256)

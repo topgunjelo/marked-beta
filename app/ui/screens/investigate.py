@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from PySide6.QtCore import QDateTime, Qt
+from PySide6.QtCore import QItemSelectionModel, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.core.timeutil import format_local, utc_now
+from app.core.timeutil import format_local, format_period, utc_now
 from app.forensics import plain_language as plain
 from app.forensics.chrome_history import case_sources
 from app.models.finding import Finding
@@ -25,14 +25,17 @@ from app.services.collection import CollectionService
 from app.services.guided_review import Gap, compare_history, coverage_details, lead_observation, replay_limits
 from app.services.investigation import InvestigationResult, InvestigationService, preset_range
 from app.ui.components.app_starts import AppStarts
+from app.ui.components.away import AwayChoices
 from app.ui.components.event_table import EventListModel, EventTable
 from app.ui.components.inspector import Inspector, add_events_to_case
 from app.ui.components.widgets import (
+    ChoiceBox,
     DateTimeBox,
     EmptyState,
     FlowLayout,
     PageHeader,
     button,
+    choose_row,
     clear_layout,
     divider,
     label,
@@ -46,14 +49,6 @@ from app.ui.dialogs.recovery import preserve_copy
 from app.ui.tasks import run_task
 
 PRESETS = (("Last hour", "hour"), ("Today", "today"), ("Last 24 hours", "day"), ("Last 7 days", "week"))
-
-
-def to_qdt(dt: datetime) -> QDateTime:
-    return QDateTime.fromSecsSinceEpoch(int(dt.timestamp()))
-
-
-def from_qdt(q: QDateTime) -> datetime:
-    return q.toPython().astimezone()
 
 
 def _period(f: Finding) -> str:
@@ -106,12 +101,16 @@ class InvestigateScreen(QWidget):
         super().__init__(parent)
         self.ctx = ctx
         self.result: InvestigationResult | None = None
+        self.review_btn = None
         self.running = False
         self._queued = False  # a newer request arrived while one was running
         self._lock_period: tuple[datetime, datetime] | None = None
         self._period_revision = 0
         self._away_pending = False
+        self._wanted: Finding | None = None  # the finding this review was opened for
+        self._lead: Finding | None = None  # the same finding as this review found it
         self._gaps: list[Gap] = []
+        self._gap_chosen = 0
         self._comparison = ""
         self._pilot_revision = 0
         self._sources_expanded = False
@@ -125,7 +124,10 @@ class InvestigateScreen(QWidget):
         self.save_btn.clicked.connect(self._save_case)
         self.report_btn = button("Create report…")
         self.report_btn.clicked.connect(self._report)
-        for b in (self.save_btn, self.report_btn):
+        self.preserve_btn = button("Preserve this period…")
+        self.preserve_btn.clicked.connect(self._preserve_period)
+        self.outputs = self.preserve_btn, self.save_btn, self.report_btn
+        for b in self.outputs:
             b.setEnabled(False)
             self.header.add_action(b)
         lay.addWidget(self.header)
@@ -133,12 +135,9 @@ class InvestigateScreen(QWidget):
         # period: dates and the primary action on one line, quick presets on the next (fits the narrowest window)
         controls = QHBoxLayout()
         controls.setSpacing(8)
-        now = utc_now()
-        self.start = DateTimeBox(to_qdt(now - timedelta(hours=2)))
-        self.end = DateTimeBox(to_qdt(now))
-        for w in (self.start, self.end):
-            w.setDisplayFormat("dd MMM yyyy  HH:mm")
-            w.setCalendarPopup(True)
+        now = utc_now().replace(second=0, microsecond=0)  # a suggestion in whole minutes, shown and used alike
+        self.start = DateTimeBox(now - timedelta(hours=2))
+        self.end = DateTimeBox(now)
         self.start.setAccessibleName("Start of period")
         self.end.setAccessibleName("End of period")
         controls.addWidget(label("From", "secondary"))
@@ -158,6 +157,9 @@ class InvestigateScreen(QWidget):
         self.lock_preset.setToolTip("Use a saved lock and unlock from the same account and session")
         self.lock_preset.clicked.connect(self._choose_lock)
         presets.addWidget(self.lock_preset)
+        self.away_choices = AwayChoices("Other times away", compact=True)
+        self.away_choices.chosen.connect(self.investigate_range)
+        presets.addWidget(self.away_choices)
         self.preset_buttons = []
         for text, key in PRESETS:
             b = button(text, compact=True)
@@ -203,7 +205,7 @@ class InvestigateScreen(QWidget):
         self.show_all = button("", compact=True)
         self.show_all.clicked.connect(lambda: self._show_records(None))
         self.include_bg = QCheckBox()
-        self.include_bg.toggled.connect(lambda _: self._show_records(self._focus))
+        self.include_bg.toggled.connect(self._background_toggled)
         self.add_btn = button("Add selection to case…", compact=True)
         self.add_btn.clicked.connect(lambda: add_events_to_case(self.ctx, self.table.selected_events(), self))
         tbar.addWidget(self.include_bg)
@@ -225,11 +227,13 @@ class InvestigateScreen(QWidget):
         self.results.setVisible(False)
         lay.addWidget(self.results, 1)
         self._focus: Finding | None = None
+        self._subset: tuple[list, str] | None = None  # a named group of records, such as those behind the answer
         self._shown = 0
         self.start.dateTimeChanged.connect(self._period_edited)
         self.end.dateTimeChanged.connect(self._period_edited)
 
         ctx.investigate_range.connect(self.investigate_range)
+        ctx.investigate_finding.connect(self.investigate_finding)
         ctx.import_finished.connect(lambda: self.mark_stale("New import available"))
         ctx.theme.changed.connect(self.model.set_tokens)
         ctx.detail_changed.connect(self._detail_changed)
@@ -242,10 +246,8 @@ class InvestigateScreen(QWidget):
     def _apply_wording(self) -> None:
         simple = self.ctx.simple
         self.header.subtitle.setText(
-            "What happened while you were away? Choose a period and Marked shows what Windows noticed, and what it "
-            "can't tell you." if simple else
-            "Choose a period. Marked collects any new records, then reconstructs what the available evidence shows "
-            "and what it cannot show.")
+            "Choose a period to see what Windows noticed, and what it can't tell you." if simple else
+            "Choose a period. Marked shows what the records support and what they cannot show.")
         self.header.subtitle.setVisible(True)
         self.presets_label.setText("Quick periods:" if simple else "Presets:")
         self.empty.title.setText("Start with a recorded lock" if simple else "Choose the investigation period")
@@ -274,27 +276,34 @@ class InvestigateScreen(QWidget):
 
     def _records_title(self) -> None:
         simple = self.ctx.simple
-        if self._focus is not None:
+        if self._subset is not None:
+            self.records_label.setText(f"{self._subset[1]} ({self._shown:,})")
+        elif self._focus is not None:
             self.records_label.setText("Events behind this" if simple else f"Records supporting {self._focus.rule_id}")
         else:
             n = getattr(self, "_shown", 0)
             self.records_label.setText(f"{'Events' if simple else 'Records'} ({n:,})")
+
+    def showEvent(self, e) -> None:  # noqa: N802 - Qt override
+        super().showEvent(e)
+        run_task(self, self.ctx.db_path, lambda repo, _: InvestigationService(repo).away_periods(),
+                 self.away_choices.set_periods, lambda _: None)
 
     # --- running --------------------------------------------------------------------------------
 
     def _preset(self, key: str) -> None:
         self._period_edited()
         s, e = preset_range(key)
-        self.start.setDateTime(to_qdt(s))
-        self.end.setDateTime(to_qdt(e))
+        self.start.set_moment(s)
+        self.end.set_moment(e)
 
     def _period_edited(self) -> None:
         self._period_revision += 1
         self._lock_period = None
         self._away_pending = False
+        self._wanted = None
         if self.result is not None:
-            self.save_btn.setEnabled(False)
-            self.report_btn.setEnabled(False)
+            self._set_outputs(False)
             self.status.setText("Period changed. Select Investigate to review it.")
 
     def _choose_lock(self, *, guided=False) -> None:
@@ -311,8 +320,8 @@ class InvestigateScreen(QWidget):
                 return
             start, end = (event.timestamp for event in pair)
             self._period_edited()
-            self.start.setDateTime(to_qdt(start))
-            self.end.setDateTime(to_qdt(end))
+            self.start.set_moment(start)
+            self.end.set_moment(end)
             self._lock_period = start, end
             if guided:
                 self.run()
@@ -338,18 +347,36 @@ class InvestigateScreen(QWidget):
                 self.status.setText("Checking saved lock and unlock times…")
                 self._choose_lock(guided=True)
             return
-        self.start.setDateTime(to_qdt(start))
-        self.end.setDateTime(to_qdt(min(end, utc_now())))
+        self.start.set_moment(start)
+        self.end.set_moment(min(end, utc_now()))
         self.ctx.navigate.emit("investigate")
         self.run()
+
+    def investigate_finding(self, finding: Finding) -> None:
+        """Review the period of one finding and lead with it. Its records can reach further than its own times:
+        activity during a locked night still needs the lock and the unlock."""
+        first, last = self.ctx.repo.event_span(finding.event_uids) or (finding.first_seen, finding.last_seen)
+        self._period_edited()
+        margin = timedelta(minutes=30)
+        self.start.set_moment(min(first, finding.first_seen) - margin)
+        self.end.set_moment(min(max(last, finding.last_seen) + margin, utc_now()))
+        self._wanted = finding
+        self.ctx.navigate.emit("investigate")
+        self.run()
+
+    def _found_again(self, result: InvestigationResult) -> Finding | None:
+        if self._wanted is None:
+            return None
+        cited = set(self._wanted.event_uids)
+        same = [f for f in result.findings if f.rule_id == self._wanted.rule_id and cited & set(f.event_uids)]
+        return max(same, key=lambda f: len(cited & set(f.event_uids)), default=None)
 
     def mark_stale(self, reason: str) -> None:
         if self.running:
             self._queued = True
         if self.running or self.result is not None:
             self.status.setText(f"{reason}. Run the investigation again to update these findings.")
-            self.save_btn.setEnabled(False)
-            self.report_btn.setEnabled(False)
+            self._set_outputs(False)
 
     def run(self) -> None:
         simple = self.ctx.simple
@@ -359,7 +386,7 @@ class InvestigateScreen(QWidget):
             self.status.setText("Finishing the current one. The new period runs next." if simple
                                 else "Finishing the current investigation. The new period runs next.")
             return
-        start, end = self._lock_period or (from_qdt(self.start.dateTime()), from_qdt(self.end.dateTime()))
+        start, end = self.start.moment(), self.end.moment(latest=True)
         if end <= start:
             self.status.setProperty("role", "error")
             self.status.setText("The end of the period must be after the start.")
@@ -367,8 +394,7 @@ class InvestigateScreen(QWidget):
             return
         self.running = True
         self._period_revision += 1
-        self.save_btn.setEnabled(False)
-        self.report_btn.setEnabled(False)
+        self._set_outputs(False)
         self.go.setEnabled(False)
         self.progress.setVisible(True)
         self.status.setProperty("role", "secondary")
@@ -384,6 +410,7 @@ class InvestigateScreen(QWidget):
 
         def ready(payload):
             result, self._gaps = payload
+            self._gap_chosen = 0
             self._done(result)
 
         run_task(self, self.ctx.db_path, work, ready, self._failed, self.status.setText)
@@ -406,13 +433,17 @@ class InvestigateScreen(QWidget):
                 self.run()
 
     def _show_period(self, result: InvestigationResult) -> None:
-        period = f"{format_local(result.start, False)} to {format_local(result.end, False)}"
+        period = format_period(result.start, result.end)
         message = f"Showing {period}." if self.ctx.simple else f"Investigated {period}."
         if self._lock_period == (result.start, result.end):
             if any(iv.start == result.start and iv.end == result.end for iv in result.locked):
                 message += " Latest saved lock and unlock for the same session."
             else:
                 message += " The new check could not confirm the saved pair. Review the gaps."
+        if self._wanted is not None and self._lead is None:
+            message += " The finding you opened no longer appears in the saved activity. This is everything found instead."
+        if any(box.happened_twice() for box in (self.start, self.end)):
+            message += " The clock went back during this period, so one of these times happened twice. Both are included."
         self.status.setText(message)
 
     def _done(self, result: InvestigationResult) -> None:
@@ -423,19 +454,20 @@ class InvestigateScreen(QWidget):
             self._run_queued()
             return
         self.result = result
+        if not self.ctx.repo.get_setting("guided_review_opened"):
+            self.ctx.repo.set_setting("guided_review_opened", True)
+        self._lead = self._found_again(result)
         self._comparison = ""
         self.ctx.data_changed.emit()
         self._show_period(result)
         self.empty.setVisible(False)
         self.results.setVisible(True)
-        self.save_btn.setEnabled(True)
-        self.report_btn.setEnabled(True)
+        self._set_outputs(True)
         self._render()
         self.report_scroll.verticalScrollBar().setValue(0)
         if self.pilot.isChecked():
             self._compare()
-        selected = self._lock_period or (from_qdt(self.start.dateTime()), from_qdt(self.end.dateTime()))
-        if selected != (result.start, result.end):
+        if (self.start.moment(), self.end.moment(latest=True)) != (result.start, result.end):
             self.mark_stale("Period changed")
         self._run_queued()
 
@@ -445,7 +477,7 @@ class InvestigateScreen(QWidget):
         if self.result is None:
             return
         self._render_report()
-        self._show_records(None)
+        self._show_records(self._lead)
 
     def _render_report(self) -> None:
         r = self.result
@@ -454,12 +486,25 @@ class InvestigateScreen(QWidget):
         simple = self.ctx.simple
         clear_layout(self.report_lay)
         self.report_lay.addWidget(label("What happened" if simple else "Summary", "section"))
-        fact, gap, selected = lead_observation(r)
+        if self._lead is not None:
+            f = self._lead
+            title, fact, gap = ((plain.finding_title(f), plain.finding_explanation(f), "What it can't prove: " + plain.finding_limits(f))
+                                if simple else (f.title, f.explanation, "Limits: " + f.limitations))
+            self.report_lay.addWidget(label(title, "subsection", wrap=True, selectable=True))
+            cited = set(f.event_uids)
+            selected = [e for e in r.events if e.event_uid in cited]
+        else:
+            fact, gap, selected = lead_observation(r)
         self.lead = label(fact, "body", wrap=True, selectable=True)
         self.limit = label(gap, "warning", wrap=True, selectable=True)
         self.report_lay.addWidget(self.lead)
         self.report_lay.addWidget(self.limit)
+        if self._lead is not None:
+            step = plain.finding_review(self._lead) if simple else self._lead.review
+            if step:
+                self.report_lay.addWidget(label(("What you can do: " if simple else "Review: ") + step, "secondary", wrap=True))
         actions = FlowLayout(h_spacing=6, v_spacing=4)
+        self.review_btn = None
         if selected:
             self.review_btn = button(f"Review {len(selected):,} " + ("event" if len(selected) == 1 else "events"),
                                      compact=True)
@@ -468,9 +513,6 @@ class InvestigateScreen(QWidget):
         self.replay_btn = button("Replay activity", compact=True)
         self.replay_btn.clicked.connect(self._replay)
         actions.addWidget(self.replay_btn)
-        self.preserve_btn = button("Preserve this period…", compact=True)
-        self.preserve_btn.clicked.connect(lambda: self._preserve_period(r))
-        actions.addWidget(self.preserve_btn)
         self.report_lay.addLayout(actions)
         if simple:
             if r.summary:
@@ -485,7 +527,7 @@ class InvestigateScreen(QWidget):
                 toggle.toggled.connect(self._expand_summary)
                 toggle.toggled.connect(narrative.setVisible)
                 narrative.setVisible(self._summary_expanded)
-                self.report_lay.addWidget(toggle, 0, Qt.AlignmentFlag.AlignLeft)
+                actions.addWidget(toggle)
                 self.report_lay.addWidget(narrative)
         else:
             for line in r.summary:
@@ -501,11 +543,13 @@ class InvestigateScreen(QWidget):
         bl.addWidget(holder)
         if self._gaps:
             bl.addWidget(label("Review a gap", "subsection"))
-            self.gap_picker = QComboBox()
+            self.gap_picker = ChoiceBox()
             self.gap_picker.setAccessibleName("Coverage gaps by activity and time")
             self.gap_picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
             self.gap_picker.addItems([g.title for g in self._gaps])
-            self.gap_detail = label(self._gaps[0].detail, "secondary", wrap=True, selectable=True)
+            chosen = self._gap_chosen if self._gap_chosen < len(self._gaps) else 0
+            self.gap_picker.setCurrentIndex(chosen)
+            self.gap_detail = label(self._gaps[chosen].detail, "secondary", wrap=True, selectable=True)
             self.gap_picker.currentIndexChanged.connect(self._gap_changed)
             bl.addWidget(self.gap_picker)
             bl.addWidget(self.gap_detail)
@@ -553,14 +597,6 @@ class InvestigateScreen(QWidget):
             bl.addWidget(label(plain.plain_text(n) if simple else n, "warning", wrap=True))
         self.report_lay.addWidget(box)
 
-        self.pilot = QCheckBox("Compare with local history (pilot)")
-        self.pilot.setChecked(self.ctx.repo.get_setting("history_pilot") is True)
-        self.pilot.toggled.connect(self._pilot_changed)
-        self.report_lay.addWidget(self.pilot)
-        self.comparison = label(self._comparison, "secondary", wrap=True, selectable=True)
-        self.comparison.setVisible(self.pilot.isChecked())
-        self.report_lay.addWidget(self.comparison)
-
         heading = f"Worth checking ({len(r.findings)})" if simple else f"Findings ({len(r.findings)})"
         self.report_lay.addWidget(label(heading, "section"))
         if not r.findings:
@@ -571,6 +607,14 @@ class InvestigateScreen(QWidget):
                 "conclusions.", "secondary", wrap=True))
         for f in r.findings:
             self.report_lay.addWidget(FindingRow(f, self._show_records, self.ctx.theme.tokens, simple))
+        self.report_lay.addWidget(label("More ways to check" if simple else "Further checks", "section"))
+        self.pilot = QCheckBox("Compare with local history (pilot)")
+        self.pilot.setChecked(self.ctx.repo.get_setting("history_pilot") is True)
+        self.pilot.toggled.connect(self._pilot_changed)
+        self.report_lay.addWidget(self.pilot)
+        self.comparison = label(self._comparison, "secondary", wrap=True, selectable=True)
+        self.comparison.setVisible(self.pilot.isChecked())
+        self.report_lay.addWidget(self.comparison)
         browser = button("Preview browser history…", compact=True)
         browser.clicked.connect(lambda: preview_visits(self, r) if self.save_btn.isEnabled() else
                                self.ctx.status_message.emit("Review the period before previewing browser history."))
@@ -581,9 +625,24 @@ class InvestigateScreen(QWidget):
                                             "Synced visits may come from another device.", "secondary", wrap=True))
         self.report_lay.addWidget(AppStarts(r, self._app_group))
         self.report_lay.addStretch(1)
+        self._point_to_next_step()
+
+    def _set_outputs(self, on: bool) -> None:
+        """Copies, cases and reports are made from a finished review of the period on screen, never from an old one."""
+        for b in self.outputs:
+            b.setEnabled(on)
+        self._point_to_next_step()
+
+    def _point_to_next_step(self) -> None:
+        """One filled button at a time: first the review, then the records behind its answer."""
+        answered = self.review_btn is not None and self.report_btn.isEnabled()
+        self.go.set_primary(not answered)
+        if self.review_btn is not None:
+            self.review_btn.set_primary(answered)
 
     def _gap_changed(self, index):
         if 0 <= index < len(self._gaps):
+            self._gap_chosen = index
             self.gap_detail.setText(self._gaps[index].detail)
 
     def _replay(self):
@@ -615,23 +674,36 @@ class InvestigateScreen(QWidget):
         run_task(self, self.ctx.db_path, lambda repo, _: compare_history(repo, result), ready,
                  lambda _: ready("Comparison skipped. Local history could not be checked."))
 
-    def _preserve_period(self, result):
-        if self.result is result and self.save_btn.isEnabled():
-            preserve_copy(self, investigation=result)
-        else:
-            self.ctx.status_message.emit("Review the selected period again before preserving it.")
+    def _preserve_period(self):
+        preserve_copy(self, investigation=self.result)
 
     def _app_group(self, events):
         self._selected_records(events, "App start records")
 
     def _selected_records(self, events, title):
         self._focus = None
+        self._subset = events, title
         self._shown = len(events)
-        self.model.set_events(events)
-        self.records_label.setText(f"{title} ({len(events):,})")
+        self._records_title()
         self.show_all.show()
-        if events:
-            self.table.selectRow(0)
+        self._list(events)
+
+    def _background_toggled(self) -> None:
+        if self._subset is None:
+            self._show_records(self._focus)
+
+    def _list(self, events) -> None:
+        """A different list keeps the record that was open, when it is still in it."""
+        current = self.inspector.current.event_uid if self.inspector.current else None
+        chosen = {e.event_uid for e in self.table.selected_events()}
+        self.model.set_events(events)
+        if not events:
+            return
+        choose_row(self.table, next((i for i, e in enumerate(events) if e.event_uid == current), 0))
+        flags = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
+        for i, event in enumerate(events):
+            if len(chosen) > 1 and event.event_uid in chosen:
+                self.table.selectionModel().select(self.model.index(i, 0), flags)
 
     def _expand_sources(self, expanded: bool) -> None:
         self._sources_expanded = expanded
@@ -642,7 +714,7 @@ class InvestigateScreen(QWidget):
     def _show_records(self, finding: Finding | None) -> None:
         if self.result is None:
             return
-        self._focus = finding
+        self._focus, self._subset = finding, None
         if finding is not None:
             uids = set(finding.event_uids)
             events = [e for e in self.result.events if e.event_uid in uids]
@@ -651,9 +723,7 @@ class InvestigateScreen(QWidget):
         self._shown = len(events)
         self._records_title()
         self.show_all.setVisible(finding is not None)
-        self.model.set_events(events)
-        if events:
-            self.table.selectRow(0)
+        self._list(events)
 
     # --- outputs --------------------------------------------------------------------------------
 

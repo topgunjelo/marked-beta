@@ -5,7 +5,8 @@ from __future__ import annotations
 import re
 from datetime import timedelta
 
-from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtCore import QSignalBlocker, Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -18,15 +19,18 @@ from PySide6.QtWidgets import (
 )
 
 from app import __version__
+from app.core.about import RELEASES, version_details, version_line
 from app.core.paths import data_dir, log_dir, reports_dir
 from app.core.timeutil import format_local, from_utc_iso, utc_now
 from app.forensics import plain_language as plain
 from app.forensics.rules.engine import RULES
 from app.forensics.sources import EVIDENCE_SOURCES, OBSERVER
 from app.models.source import SourceState
+from app.services import sign_in_start
 from app.services.collection import CollectionService
 from app.services.elevation import check_import_access, run_elevated_collection
 from app.storage.repository import EventFilter
+from app.storage.upgrade_copy import drop_copy, expires
 from app.ui.components.widgets import (
     FlowLayout,
     NumberBox,
@@ -75,8 +79,8 @@ def section(title: str, intro: str = "") -> tuple[QWidget, QVBoxLayout]:
     frame.title_label = label(title, "section")
     lay.addWidget(frame.title_label)
     frame.intro_label = label(intro, "secondary", wrap=True)
-    frame.intro_label.setVisible(bool(intro))
     lay.addWidget(frame.intro_label)
+    frame.intro_label.setVisible(bool(intro))  # after it has a parent, or it opens as a window of its own
     return frame, lay
 
 
@@ -146,9 +150,18 @@ class SettingsScreen(QWidget):
         self.track_sessions = QCheckBox("Record session changes while Marked is open")
         self.track_sessions.setToolTip("Includes lock, unlock and session connection changes even when scheduled imports are paused.")
         self.track_sessions.setChecked(bool(p.get("session_tracking")))
-        self.track_sessions.toggled.connect(lambda enabled: p.set("session_tracking", enabled))
+        self.track_sessions.toggled.connect(self._track_sessions)
         bl.addWidget(self.track_sessions)
         bl.addWidget(self.tray)
+        self.at_sign_in = QCheckBox("Open Marked beside the clock when I sign in to Windows")
+        self.at_sign_in.setChecked(sign_in_start.enabled())
+        self.at_sign_in.toggled.connect(self._at_sign_in)
+        self.at_sign_in_note = label("", "secondary", wrap=True)
+        self.at_sign_in_note.setContentsMargins(25, 0, 0, 0)
+        for w in (self.at_sign_in, self.at_sign_in_note):
+            w.setVisible(sign_in_start.available())  # a copy run from its source code has no program to open
+            bl.addWidget(w)
+        self._describe_sign_in_start()
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(8)
@@ -182,13 +195,22 @@ class SettingsScreen(QWidget):
         self.admin_btn.clicked.connect(self._admin_collect)
         row.addWidget(self.check_btn)
         row.addWidget(self.admin_btn)
+        self.signins_btn = button("View saved sign-ins")
+        self.signins_btn.clicked.connect(ctx.view_signins.emit)
+        row.addWidget(self.signins_btn)
         row.addStretch(1)
         bl.addLayout(row)
         self.sources_status = label("", "secondary", wrap=True)
         bl.addWidget(self.sources_status)
-        self.signins_btn = button("View saved sign-ins")
-        self.signins_btn.clicked.connect(ctx.view_signins.emit)
-        bl.addWidget(self.signins_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        self.read_scripts = QCheckBox("Also read PowerShell scripts that Windows saved")
+        self.read_scripts.setChecked(bool(p.get("read_scripts")))
+        self.read_scripts.toggled.connect(self._read_scripts)
+        bl.addWidget(self.read_scripts)
+        scripts_note = label("Windows saves the text of scripts that contain commands worth a closer look, including some "
+                             "that were typed. A script can hold a password. Turning this off keeps what is already saved, "
+                             "until you delete it.", "secondary", wrap=True)
+        scripts_note.setContentsMargins(25, 0, 0, 0)
+        bl.addWidget(scripts_note)
         lay.addWidget(self.sources_box)
 
         # rules
@@ -228,6 +250,15 @@ class SettingsScreen(QWidget):
         self.backup_status = label(backup_status(self.ctx.repo), "secondary", wrap=True)
         self.ctx.data_changed.connect(lambda: self.backup_status.setText(backup_status(self.ctx.repo)))
         bl.addWidget(self.backup_status)
+        self.update_copy = QWidget()
+        crow = QHBoxLayout(self.update_copy)
+        crow.setContentsMargins(0, 0, 0, 0)
+        self.update_copy_label = label("", "secondary", wrap=True)
+        crow.addWidget(self.update_copy_label, 1)
+        remove_copy = button("Delete this copy now")
+        remove_copy.clicked.connect(self._delete_update_copy)
+        crow.addWidget(remove_copy, 0, Qt.AlignmentFlag.AlignTop)
+        bl.addWidget(self.update_copy)
         from app.ui.components.copy_schedule import CopySchedule
         self.copy_schedule = CopySchedule(ctx)
         bl.addWidget(self.copy_schedule)
@@ -281,7 +312,18 @@ class SettingsScreen(QWidget):
 
         # about
         box, bl = section("About")
-        bl.addWidget(label(f"Marked {__version__}", "body"))
+        self.version_label = label(version_line(), "body", wrap=True)
+        bl.addWidget(self.version_label)
+        vrow = QHBoxLayout()
+        self.newer_btn = button("See if there is a newer version…")
+        self.newer_btn.clicked.connect(self._newer_version)
+        self.copy_version_btn = button("Copy version details")
+        self.copy_version_btn.setToolTip("Version and Windows build for a bug report. No names and no folders.")
+        self.copy_version_btn.clicked.connect(self._copy_version)
+        vrow.addWidget(self.newer_btn)
+        vrow.addWidget(self.copy_version_btn)
+        vrow.addStretch(1)
+        bl.addLayout(vrow)
         bl.addWidget(label("Typefaces: Instrument Sans and IBM Plex Mono, both under the SIL Open Font License 1.1.",
                            "secondary", wrap=True))
         bl.addWidget(label("Marked is a personal investigation tool, not antivirus software. It cannot prove that a "
@@ -291,7 +333,11 @@ class SettingsScreen(QWidget):
         logs.clicked.connect(lambda: self.ctx.status_message.emit(open_folder(log_dir()) or "Opened log folder."))
         onboarding = button("Show the introduction again")
         onboarding.clicked.connect(self._onboarding)
+        self.help_btn = button("Help")
+        self.help_btn.setToolTip("Answers to common questions, and how to report a problem (F1)")
+        self.help_btn.clicked.connect(lambda: self.window().show_help())
         arow = QHBoxLayout()
+        arow.addWidget(self.help_btn)
         arow.addWidget(logs)
         arow.addWidget(onboarding)
         arow.addStretch(1)
@@ -303,6 +349,24 @@ class SettingsScreen(QWidget):
         ctx.data_changed.connect(self.render_sources)
         ctx.detail_changed.connect(self._detail_changed)
         ctx.preference_changed.connect(self._preference_changed)
+
+    def _copy_version(self) -> None:
+        QGuiApplication.clipboard().setText(version_details())
+        self.ctx.status_message.emit("Copied version details.")
+
+    def _newer_version(self) -> None:
+        """Marked itself stays offline. The person's own browser opens the page, and only after a yes."""
+        box = QMessageBox(self)
+        box.setWindowTitle("See if there is a newer version")
+        box.setText(f"This copy is Marked {__version__}. Open the page that lists every version?")
+        box.setInformativeText(f"{RELEASES}\n\nYour browser will open this address. GitHub sees that visit like any other. "
+                               "Marked itself does not go online and sends nothing.")
+        go = box.addButton("Open in browser", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(go)
+        box.exec()
+        if box.clickedButton() is go and not QDesktopServices.openUrl(QUrl(RELEASES)):
+            self.ctx.status_message.emit(f"No browser opened. The address is {RELEASES}")
 
     def _report_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Default report folder", self.report_folder_label.text())
@@ -461,7 +525,7 @@ class SettingsScreen(QWidget):
             if src.key == "security" and receipt:
                 g.addWidget(label(self._import_summary(receipt), "secondary", wrap=True))
                 g.addWidget(label("The access status above is for regular background checks.", "secondary", wrap=True))
-            if src.channel != OBSERVER and row and row["state"] in ("access_denied", "not_installed", "error"):
+            if src.channel != OBSERVER and row and row["state"] in ("access_denied", "not_installed", "error", "off"):
                 if simple:
                     help_text = plain.SOURCE_HELP.get(src.key) or "Marked will try again next time it checks."
                 else:
@@ -509,6 +573,44 @@ class SettingsScreen(QWidget):
             self.ctx.data_changed.emit()
             self.ctx.import_finished.emit()
 
+    def _track_sessions(self, on: bool) -> None:
+        from app.ui.view_lock import owner_agrees
+
+        if not on and not owner_agrees(self.ctx, self, "Stop recording when this computer is locked and unlocked?"):
+            with QSignalBlocker(self.track_sessions):
+                self.track_sessions.setChecked(True)
+            return
+        self.ctx.prefs.set("session_tracking", on)
+
+    def _at_sign_in(self, on: bool) -> None:
+        from app.ui.view_lock import owner_agrees
+
+        question = ("Use this copy instead of the other copy at sign-in?" if on else
+                    "Stop opening Marked when you sign in to Windows?")
+        if (on and not sign_in_start.other_copy()) or owner_agrees(self.ctx, self, question):
+            try:
+                sign_in_start.set_enabled(on)
+            except OSError as exc:
+                self.ctx.status_message.emit(f"Windows did not save this choice. {exc.strerror or exc}")
+        with QSignalBlocker(self.at_sign_in):
+            self.at_sign_in.setChecked(sign_in_start.enabled())
+        self._describe_sign_in_start()
+
+    def _describe_sign_in_start(self) -> None:
+        self.at_sign_in_note.setText(
+            "Windows has turned this off. To allow it again, open Windows Settings, then Apps, then Startup."
+            if sign_in_start.blocked() else
+            "Another copy is set to open at sign-in. Turn this on to use this copy instead."
+            if sign_in_start.other_copy() else
+            "This copy is set to open in the tray at sign-in. If you move it, turn this on again from its new folder."
+            if sign_in_start.enabled() else
+            "Marked can only record locks and unlocks while it is open. After a restart, open it again or turn this on.")
+
+    def _read_scripts(self, on: bool) -> None:
+        self.ctx.prefs.set("read_scripts", on)
+        if self.check_btn.isEnabled():  # otherwise a check or an import is already running
+            self._check_sources()
+
     def _check_sources(self) -> None:
         self.check_btn.setEnabled(False)
         self.admin_btn.setEnabled(False)
@@ -536,15 +638,20 @@ class SettingsScreen(QWidget):
             finish(self._import_summary(receipt) if receipt else message)
 
         def ready(access):
-            reader, error = access
+            way, error = access
             if error:
                 finish(error)
                 return
-            prompt = ("Windows denied regular access. Allow the installed Marked Security Reader to request "
-                      "administrator permission for a one-time import?" if reader else
-                      "Use your current access for a one-time import?")
+            prompt = {
+                "reader": "Windows denied regular access. Allow the installed Marked Security Reader to request "
+                          "administrator permission for a one-time import?",
+                "windows": "Windows shows its sign-in records only with an administrator's permission. Ask for it now, "
+                           "for one check?\n\nThe next window comes from Windows. It names Windows Event Log Utility by "
+                           "Microsoft. That tool copies the records into Marked's folder. Marked reads the copy, deletes "
+                           "it and gets no extra rights.\n\n",
+                "": "Use your current access for a one-time import?"}[way]
             days = max(1, min(365, int(self.ctx.prefs.get("lookback_days"))))
-            prompt += (f" Marked will check the past {days} {'day' if days == 1 else 'days'} for sign-ins, "
+            prompt += ("" if prompt.endswith("\n") else " ") + (f"Marked will check the past {days} {'day' if days == 1 else 'days'} for sign-ins, "
                        "locks, program starts, clock changes and cleared logs. Background access stays the same.")
             answer = QMessageBox.question(self, "Check sign-in history", prompt,
                                           QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
@@ -553,7 +660,7 @@ class SettingsScreen(QWidget):
                 finish("One-time import cancelled.")
                 return
             self.sources_status.setText("Checking Windows activity…")
-            run_task(self, db, lambda repo, _p: run_elevated_collection(repo, allow_reader=reader), done, finish)
+            run_task(self, db, lambda repo, _p: run_elevated_collection(repo, way=way), done, finish)
 
         run_task(self, db, lambda repo, _p: check_import_access(repo), ready, finish)
 
@@ -590,6 +697,17 @@ class SettingsScreen(QWidget):
 
     def refresh_disk_status(self) -> None:
         self.disk_status.setVisible(self.ctx.repo.scrub_pending())
+        due = expires(self.ctx.db_path)
+        self.update_copy.setVisible(due is not None)
+        if due is not None:
+            self.update_copy_label.setText(
+                f"The last update kept a copy of your earlier history until {format_local(due, False)}, in case you need "
+                "the older version of Marked. Deleting history or a case removes it at once.")
+
+    def _delete_update_copy(self) -> None:
+        if not drop_copy(self.ctx.db_path):
+            self.data_status.setText("The copy is in use and could not be deleted. Close other programs, then try again.")
+        self.refresh_disk_status()
 
     def _delete_history(self) -> None:
         box = QMessageBox(self)

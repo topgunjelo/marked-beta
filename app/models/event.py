@@ -21,6 +21,9 @@ class Category(StrEnum):
     AUDIT = "audit"  # log cleared
     NETWORK = "network"  # Sysmon 3, 22
     FILE = "file"  # Sysmon 11
+    SOFTWARE = "software"  # programs and apps installed, updated or removed
+    PROTECTION = "protection"  # Defender and the firewall
+    SCRIPT = "script"  # PowerShell script text Windows recorded
 
     @property
     def label(self) -> str:
@@ -37,6 +40,9 @@ _CATEGORY_LABELS = {
     Category.AUDIT: "Audit log",
     Category.NETWORK: "Network",
     Category.FILE: "File",
+    Category.SOFTWARE: "Software",
+    Category.PROTECTION: "Protection",
+    Category.SCRIPT: "Script",
 }
 
 

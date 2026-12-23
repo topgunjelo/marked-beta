@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer, Signal
+import logging
+import sqlite3
+
+from PySide6.QtCore import QElapsedTimer, QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QComboBox,
     QHBoxLayout,
     QInputDialog,
     QListWidget,
@@ -13,10 +15,12 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QSplitter,
     QStackedWidget,
+    QStyledItemDelegate,
     QVBoxLayout,
     QWidget,
 )
 
+from app.core.text import visible
 from app.core.timeutil import format_local, from_utc_iso, utc_now
 from app.forensics import plain_language as plain
 from app.forensics.chrome_history import split_case_sources
@@ -25,10 +29,12 @@ from app.storage.repository import CaseRecord, EventFilter
 from app.ui.components.event_table import EventTable, PagedEventModel
 from app.ui.components.inspector import Inspector
 from app.ui.components.widgets import (
+    ChoiceBox,
     EmptyState,
     FlowLayout,
     PageHeader,
     button,
+    choose_row,
     divider,
     label,
     literal_auto_text,
@@ -38,6 +44,18 @@ from app.ui.context import AppContext
 from app.ui.dialogs.recovery import preserve_copy, save_report_receipt, verify_copy
 from app.ui.tasks import run_task
 
+log = logging.getLogger(__name__)
+
+SAVE_PAUSE_MS = 600
+SAVE_WITHIN_MS = 3000
+
+
+class _FittedItem(QStyledItemDelegate):
+    """A case is never wider than the list, so a long title ends with an ellipsis instead of being cut."""
+
+    def sizeHint(self, option, index) -> QSize:  # noqa: N802 - Qt override
+        return QSize(0, super().sizeHint(option, index).height())
+
 
 class CasesScreen(QWidget):
     case_renamed = Signal()
@@ -46,6 +64,7 @@ class CasesScreen(QWidget):
         super().__init__(parent)
         self.ctx = ctx
         self.case: CaseRecord | None = None
+        self.save_error = ""
         self._health_revision = 0
         self._copy_info = None
         self._copy_path = None
@@ -65,6 +84,8 @@ class CasesScreen(QWidget):
         split = QSplitter(Qt.Orientation.Horizontal)
         split.setChildrenCollapsible(False)
         self.list = QListWidget()
+        self.list.setItemDelegate(_FittedItem(self.list))
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list.setMinimumWidth(158)
         self.list.setAccessibleName("Cases")
         self.list.currentItemChanged.connect(lambda cur, _p: self._open(cur.data(Qt.ItemDataRole.UserRole) if cur else None))
@@ -79,8 +100,9 @@ class CasesScreen(QWidget):
         split.setSizes([260, 900])
         lay.addWidget(split, 1)
 
-        self._save_timer = QTimer(self, singleShot=True, interval=600)
+        self._save_timer = QTimer(self, singleShot=True)
         self._save_timer.timeout.connect(self._save_text)
+        self._unsaved_since = QElapsedTimer()
         ctx.cases_changed.connect(self.reload)
         ctx.data_changed.connect(self._copy_updated)
         ctx.open_case.connect(self.select_case)
@@ -116,8 +138,8 @@ class CasesScreen(QWidget):
             self._evidence_title()
 
     def _item_text(self, title: str, case_id: str, count: int, status: str) -> str:
-        noun = "events" if self.ctx.simple else "records"
-        return f"{title}\n{case_id}   {count} {noun}   {status}"
+        noun = ("event" if self.ctx.simple else "record") + ("" if count == 1 else "s")
+        return visible(f"{title}\n{case_id}   {count} {noun}   {status}")
 
     def _build_detail(self) -> QWidget:
         w = QWidget()
@@ -130,8 +152,8 @@ class CasesScreen(QWidget):
         self.title = QLineEdit()
         self.title.setProperty("role", "titleedit")
         self.title.setAccessibleName("Case title")
-        self.title.textEdited.connect(lambda _: self._save_timer.start())
-        self.status = QComboBox()
+        self.title.textChanged.connect(self._queue_save)  # not textEdited: dictation and screen readers set the text
+        self.status = ChoiceBox()
         self.status.addItem("Open", "open")
         self.status.addItem("Closed", "closed")
         self.status.currentIndexChanged.connect(self._status_changed)
@@ -164,33 +186,39 @@ class CasesScreen(QWidget):
         ll = QVBoxLayout(left)
         ll.setContentsMargins(0, 0, 8, 0)
         ll.setSpacing(8)
-        self.copy_status = label("", "secondary", wrap=True, selectable=True)
-        ll.addWidget(self.copy_status)
-        self.check_copy = button("Check destination", compact=True)
-        self.check_copy.clicked.connect(self._check_destination)
-        ll.addWidget(self.check_copy)
         self.notes_heading = label("", "subsection")
         ll.addWidget(self.notes_heading)
         self.notes = QPlainTextEdit()
         self.notes.setPlaceholderText("What you were investigating, what you checked, what you concluded.")
         self.notes.setAccessibleName("Investigator notes")
-        self.notes.textChanged.connect(lambda: self._save_timer.start())
+        self.notes.textChanged.connect(self._queue_save)
         self.notes.setMinimumHeight(130)
         ll.addWidget(self.notes)
-        self.saved = label("", "tertiary")
+        self.saved = label("", "caption")
         ll.addWidget(self.saved)
+        # What matters first: what to check, then where the copies are, then the longer summary.
+        ll.addWidget(divider())
+        self.findings_heading = label("", "subsection")
+        ll.addWidget(self.findings_heading)
+        self.findings = label("", "body", wrap=True, selectable=True)
+        ll.addWidget(self.findings)
+        ll.addWidget(divider())
+        ll.addWidget(label("Copies and receipts", "subsection"))
+        self.copy_status = label("", "secondary", wrap=True, selectable=True)
+        ll.addWidget(self.copy_status)
+        copies = FlowLayout(h_spacing=6, v_spacing=6)
+        self.check_copy = button("Check destination", compact=True)
+        self.check_copy.clicked.connect(self._check_destination)
+        copies.addWidget(self.check_copy)
         receipt = button("Save report receipt…", compact=True)
         receipt.clicked.connect(self._receipt)
-        ll.addWidget(receipt)
+        copies.addWidget(receipt)
+        ll.addLayout(copies)
         ll.addWidget(divider())
         self.summary_heading = label("", "subsection", wrap=True)
         ll.addWidget(self.summary_heading)
         self.summary = label("", "secondary", wrap=True, selectable=True)
         ll.addWidget(self.summary)
-        self.findings_heading = label("", "subsection")
-        ll.addWidget(self.findings_heading)
-        self.findings = label("", "body", wrap=True, selectable=True)
-        ll.addWidget(self.findings)
         ll.addStretch(1)
         notes_page = scroll_page(left)
         notes_page.setMinimumWidth(240)
@@ -201,10 +229,11 @@ class CasesScreen(QWidget):
         box = QWidget()
         bl = QVBoxLayout(box)
         bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(6)
         row = FlowLayout(h_spacing=6)
-        self.evidence_label = label("Evidence", "subsection", wrap=True)
+        self.evidence_label = label("Evidence", "subsection")
         self._evidence_counts = (0, 0)
-        bl.addWidget(self.evidence_label)
+        row.addWidget(self.evidence_label)
         note = button("Edit note…", compact=True)
         note.clicked.connect(self._edit_note)
         remove = button("Remove from case", compact=True)
@@ -242,8 +271,9 @@ class CasesScreen(QWidget):
             if c.case_id == current:
                 selected_row = self.list.row(item)
         if selected_row >= 0:
-            self.list.setCurrentRow(selected_row)
+            choose_row(self.list, selected_row)
         self.list.blockSignals(False)
+        self.list.setVisible(self.list.count() > 0)  # without a case it would only be an empty box
         if selected_row >= 0:
             self._open(current, remember=False)
         elif current or self.list.count() == 0:
@@ -258,13 +288,15 @@ class CasesScreen(QWidget):
         for i in range(self.list.count()):
             if self.list.item(i).data(Qt.ItemDataRole.UserRole) == case_id:
                 if self.list.currentRow() != i:
-                    self.list.setCurrentRow(i)
+                    choose_row(self.list, i)
                 elif self.case is None or self.case.case_id != case_id:
                     self._open(case_id)
                 return
 
     def _open(self, case_id: str | None, *, remember: bool = True) -> None:
-        self._save_text()
+        if not self._save_text():
+            self._reselect()  # stay with the words that could not be written
+            return
         self.case = self.ctx.repo.get_case(case_id) if case_id else None
         if self.case is None:
             self.stack.setCurrentWidget(self.none)
@@ -386,13 +418,40 @@ class CasesScreen(QWidget):
         run_task(self, self.ctx.db_path, lambda _repo, _: recovery.destination_status(path),
                  finish, lambda _: finish("Could not check the destination."))
 
-    def _save_text(self) -> None:
+    def _queue_save(self, _text: str = "") -> None:
+        """Save in the first pause, and at the latest SAVE_WITHIN_MS after the first unsaved key."""
+        if not self._save_timer.isActive():
+            self._unsaved_since.start()
+        self._save_timer.start(max(0, min(SAVE_PAUSE_MS, SAVE_WITHIN_MS - self._unsaved_since.elapsed())))
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - another page, the tray or the viewing lock
+        self._save_text()
+        super().hideEvent(event)
+
+    def _reselect(self) -> None:
+        self.list.blockSignals(True)
+        for i in range(self.list.count()):
+            if self.case and self.list.item(i).data(Qt.ItemDataRole.UserRole) == self.case.case_id:
+                choose_row(self.list, i)
+        self.list.blockSignals(False)
+
+    def _save_text(self) -> bool:
+        """Write the title and notes. False means they are still only on screen, and `save_error` says why."""
+        self.save_error = ""
+        self._save_timer.stop()
         if self.case is None:
-            return
+            return True
         title, notes = self.title.text().strip() or "Untitled case", self.notes.toPlainText()
         if title != self.case.title or notes != self.case.notes:
             renamed = title != self.case.title
-            self.ctx.repo.update_case(self.case.case_id, title=title, notes=notes)
+            try:
+                self.ctx.repo.update_case(self.case.case_id, title=title, notes=notes)
+            except (sqlite3.Error, OSError) as exc:
+                log.exception("Case notes could not be saved")
+                self.save_error = str(exc)
+                self.saved.setText(f"Not saved yet: {exc}")
+                self.ctx.status_message.emit("Your notes are not saved yet. Keep this window open and try again.")
+                return False
             self.case.title, self.case.notes = title, notes
             self.saved.setText("Saved")
             self._refresh_copy()
@@ -409,6 +468,7 @@ class CasesScreen(QWidget):
                 break
             if renamed:
                 self.case_renamed.emit()
+        return True
 
     def _status_changed(self) -> None:
         if self.case:

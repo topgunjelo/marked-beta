@@ -12,13 +12,17 @@ from datetime import datetime, timedelta
 
 from app.core.timeutil import utc_now
 from app.forensics.collectors.usb_registry import RecognisedDevice
+from app.forensics.sources import SOURCE_BY_KEY
 from app.models.source import SourceState, SourceStatus
 from app.storage.repository import Repository
-from tests.fixtures import BASE, failed, lock, logon, make, process, service
+from tests.fixtures import BASE, failed, lock, logon, make, process, protection, service
 
+_NOW = utc_now()
 DEMO_DEVICES = [
-    RecognisedDevice(r"USBSTOR\Disk&Ven_SanDisk&Prod_Ultra&Rev_1.00\4C530001", "SanDisk Ultra USB Device", False),
-    RecognisedDevice(r"USBSTOR\Disk&Ven_Kingston&Prod_DataTraveler&Rev_1.00\001A2B", "Kingston DataTraveler USB Device", False),
+    RecognisedDevice(r"USBSTOR\Disk&Ven_SanDisk&Prod_Ultra&Rev_1.00\4C530001", "SanDisk Ultra USB Device", False,
+                     _NOW - timedelta(days=210), _NOW - timedelta(days=1), _NOW - timedelta(hours=22)),
+    RecognisedDevice(r"USBSTOR\Disk&Ven_Kingston&Prod_DataTraveler&Rev_1.00\001A2B", "Kingston DataTraveler USB Device", False,
+                     _NOW - timedelta(days=400), _NOW - timedelta(days=96)),
 ]
 
 
@@ -50,6 +54,12 @@ def seed(repo: Repository, now: datetime | None = None) -> tuple[datetime, datet
         events.append(logon(_m(day + timedelta(hours=h, minutes=7)), user="SYSTEM", logon_type=5))
     events.append(service(_m(day + timedelta(hours=4)), "Contoso Update Service"))
 
+    # an ordinary installation, with what it changed
+    owner = day + timedelta(hours=4)
+    events.append(protection.msi(1033, _m(owner), "Contoso Update Service"))
+    events.append(protection.package(3, _m(owner + timedelta(minutes=50))))
+    events.append(protection.firewall_rule(2097, _m(owner + timedelta(minutes=1)), "Contoso Update Service"))
+
     # sleep / wake through the day
     for h in (6, 9, 12, 20, 23):
         t = day + timedelta(hours=h)
@@ -75,6 +85,10 @@ def seed(repo: Repository, now: datetime | None = None) -> tuple[datetime, datet
          SourceState.AVAILABLE),
         ("devices", "Device configuration log", "Microsoft-Windows-Kernel-PnP/Configuration", SourceState.AVAILABLE),
         ("storage", "Storage partition log", "Microsoft-Windows-Partition/Diagnostic", SourceState.AVAILABLE),
+        *((key, SOURCE_BY_KEY[key].name, SOURCE_BY_KEY[key].channel, SourceState.AVAILABLE)
+          for key in ("defender", "installs", "apps", "firewall")),
+        ("powershell", SOURCE_BY_KEY["powershell"].name, SOURCE_BY_KEY["powershell"].channel, SourceState.OFF),
+        ("wlan", "Windows Wi-Fi connection history", SOURCE_BY_KEY["wlan"].channel, SourceState.EMPTY),
         ("sysmon", "Sysmon", "Microsoft-Windows-Sysmon/Operational", SourceState.NOT_INSTALLED),
     ):
         detail = "Optional. Not installed on this computer." if state == SourceState.NOT_INSTALLED else ""

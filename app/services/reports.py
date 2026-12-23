@@ -13,11 +13,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from app import COLLECTOR_VERSION
+from app.core.text import storable
 from app.core.timeutil import from_utc_iso, utc_now
 from app.forensics.chrome_history import split_case_sources
 from app.reporting import exports
 from app.reporting.model import ReportData
-from app.reporting.pdf_report import build_pdf
+from app.reporting.privacy import leave_out_computers
 from app.services.investigation import InvestigationResult
 from app.storage.repository import EventFilter, Repository
 
@@ -109,8 +110,9 @@ def write_report(data: ReportData, root: Path, formats: set[str], include_comput
         raise ReportError("Choose at least one format.")
     if not formats <= {"pdf", "csv", "json"}:
         raise ReportError("Unsupported report format.")
-    if not include_computer and data.computer:
-        data = replace(data, computer=None)
+    data = replace(data, title=storable(data.title), notes=storable(data.notes))
+    if not include_computer or not data.include_event_computers:
+        data = leave_out_computers(data)
     destination = root / report_folder_name(data)
     try:
         root.mkdir(parents=True, exist_ok=True)
@@ -153,6 +155,9 @@ def _write_and_validate(data: ReportData, folder: Path, formats: set[str],
         files.append(f)
         checksums[f.name] = exports.sha256_file(f)
     if "pdf" in formats:
+        # Imported here because the PDF library alone was a third of the launch time.
+        from app.reporting.pdf_report import build_pdf
+
         f = folder / "report.pdf"
         build_pdf(data, f, checksums or None)
         files.append(f)
@@ -197,6 +202,7 @@ def _validate(data: ReportData, files: list[Path], manifest: Path, digest: str) 
                 if next(rows, None) is not None:
                     raise ReportError("The CSV contains unexpected rows.")
         elif f.suffix == ".pdf":
-            with f.open("rb") as stream:
-                if stream.read(5) != b"%PDF-":
-                    raise ReportError("The PDF file is not valid.")
+            try:
+                exports.check_pdf(f)
+            except ValueError as exc:
+                raise ReportError(str(exc)) from exc

@@ -40,7 +40,10 @@ def verify(hwnd: int, message: str) -> Verification:
     if not hwnd:
         return Verification.FAILED
     try:
-        return _request(hwnd, message)
+        from app.core.problems import during_windows_hello
+
+        with during_windows_hello():
+            return _request(hwnd, message)
     except Exception:
         # Missing interop, failed HRESULTs and unexpected ABI results all deny.
         return Verification.FAILED

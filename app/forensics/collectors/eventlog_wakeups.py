@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import sys
 from collections import defaultdict
+from collections.abc import Collection
 from contextlib import ExitStack
 from xml.etree import ElementTree as ET
 
@@ -47,11 +48,15 @@ class EventLogWakeups(QObject):
         self._queries = _channel_queries()
         self._active: dict[str, ExitStack] = {}
 
-    def refresh(self) -> None:
+    def refresh(self, skip: Collection[str] = ()) -> None:
+        """Listen to every channel except the ones the owner has not turned on."""
         if sys.platform != "win32":
             return
         for channel, query in self._queries.items():
-            if channel not in self._active:
+            if channel in skip:
+                if channel in self._active:
+                    self._active.pop(channel).close()
+            elif channel not in self._active:
                 try:
                     self._subscribe(channel, query)
                 except Exception as exc:  # optional accelerator, including missing API or denied channel

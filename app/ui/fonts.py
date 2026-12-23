@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
+import os
 
-from PySide6.QtGui import QFont, QFontDatabase
+from PySide6.QtGui import QFont, QFontDatabase, QFontMetricsF
 
 from app.core.paths import resource_dir
 from app.ui.theme import MONO, SANS
 
 log = logging.getLogger(__name__)
+
+_FIRST_USE = "?ascent@QFontMetricsF@@QEBANXZ"  # double QFontMetricsF::ascent() const, in Qt6Gui.dll
 
 FONT_FILES = (
     "InstrumentSans-Regular.ttf",
@@ -39,6 +43,31 @@ def ui_font(size: float = 10, weight: QFont.Weight = QFont.Weight.Normal) -> QFo
     f.setWeight(weight)
     f.setHintingPreference(QFont.HintingPreference.PreferVerticalHinting)
     return f
+
+
+def warm_up() -> bool:
+    """Measure text once. The first use of any font makes Qt read every installed font, which can
+    take longer than building the main window. The launch does it on a background thread, and only once
+    the opening canvas is up: the canvas shows no text, but creating it waits for the same lock.
+
+    The binding holds the interpreter during the call, so the logo would stop in the middle of a stroke, for
+    seconds on a busy computer. The same function called directly does not. False if this Qt has no such entry."""
+    metrics = QFontMetricsF(ui_font())
+    direct = False
+    try:
+        if os.name == "nt":
+            from shiboken6 import getCppPointer
+
+            find = ctypes.windll.kernel32.GetModuleHandleW
+            find.restype, find.argtypes = ctypes.c_void_p, [ctypes.c_wchar_p]
+            if handle := find("Qt6Gui.dll"):  # the one that is loaded, never a file found by name
+                ascent = getattr(ctypes.CDLL("Qt6Gui.dll", handle=handle), _FIRST_USE)
+                ascent.restype, ascent.argtypes = ctypes.c_double, [ctypes.c_void_p]
+                direct = ascent(getCppPointer(metrics)[0]) > 0
+    except (AttributeError, OSError):
+        log.info("Reading the fonts the slower way")
+    metrics.horizontalAdvance("Marked")
+    return direct
 
 
 def mono_font(size: float = 9) -> QFont:

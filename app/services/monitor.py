@@ -12,7 +12,8 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 
 from app.forensics.collectors.eventlog_wakeups import EventLogWakeups
-from app.services.collection import CollectionResult, CollectionService
+from app.forensics.sources import SOURCE_BY_KEY
+from app.services.collection import CollectionResult, CollectionService, turned_off
 from app.storage.db import DatabaseError, open_database
 from app.storage.repository import Repository
 
@@ -53,15 +54,19 @@ class _Worker(QObject):
         if self.timer.isActive() and not self.catch_up.isActive():
             self.catch_up.start()
 
+    def _listen(self) -> None:
+        off = turned_off(self.repo) if self.repo else ()
+        self.wakeups.refresh([SOURCE_BY_KEY[key].channel for key in off])
+
     def _periodic(self):
-        self.wakeups.refresh()
+        self._listen()
         self.run_pass()
 
     @Slot(int)
     def start_timer(self, interval_s: int) -> None:
         if self.timer:
             self.timer.start(max(15, interval_s) * 1000)
-            self.wakeups.refresh()
+            self._listen()
 
     @Slot()
     def stop_timer(self) -> None:

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 
 from app.storage.repository import SCRUB_PENDING, Repository
+from app.storage.upgrade_copy import CopyError, make_copy
 
 log = logging.getLogger(__name__)
 
@@ -156,6 +158,9 @@ MIGRATIONS: list[str] = [
         SELECT ce.case_id, e.event_uid, e.collected_at, e.collector_version, e.timestamp_local
         FROM case_events ce JOIN events e USING(event_uid) WHERE e.restored_only=1;
     """,
+    # v7 — software, protection and script records. The tables stay the same, but an older Marked cannot
+    # show these types. The version makes it say so instead of failing on the first one.
+    "",
 ]
 
 SCHEMA_VERSION = len(MIGRATIONS)
@@ -164,6 +169,36 @@ SCHEMA_VERSION = len(MIGRATIONS)
 class DatabaseError(RuntimeError):
     """A storage failure with a message suitable for the user."""
 
+    def __init__(self, message: str, *, damaged: bool = False):
+        super().__init__(message)
+        self.damaged = damaged  # the file itself is broken: trying again cannot help
+
+
+def _damaged(exc: BaseException) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    return code is not None and code & 0xFF in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+
+
+def _damage(path: Path | str) -> DatabaseError:
+    return DatabaseError(f"The saved history at {path} looks damaged, so Marked stopped before changing it. "
+                         "Keep a copy of that file before you try anything else.", damaged=True)
+
+
+def set_aside(path: Path) -> Path:
+    """Give a damaged database another name beside the old one, so Marked can start with an empty history.
+    Nothing is deleted: a specialist may still recover records from it."""
+    kept = path.with_name(f"{path.stem}.damaged-{datetime.now():%Y-%m-%d-%H%M%S}{path.suffix}")
+    number = 1
+    while kept.exists():
+        number += 1
+        kept = kept.with_name(f"{path.stem}.damaged-{datetime.now():%Y-%m-%d-%H%M%S}-{number}{path.suffix}")
+    path.rename(kept)
+    for tail in ("-wal", "-shm"):
+        beside = path.with_name(path.name + tail)
+        if beside.exists():
+            beside.rename(kept.with_name(kept.name + tail))
+    return kept
+
 
 def connect(path: Path | str) -> sqlite3.Connection:
     """Open a connection configured for marked. One connection per thread."""
@@ -171,6 +206,16 @@ def connect(path: Path | str) -> sqlite3.Connection:
         conn = sqlite3.connect(str(path), timeout=15, isolation_level=None)
     except sqlite3.Error as exc:
         raise DatabaseError(f"Marked could not open its database at {path}: {exc}") from exc
+    try:
+        return _configured(conn, path)
+    except BaseException as exc:
+        conn.close()
+        if _damaged(exc):
+            raise _damage(path) from exc
+        raise
+
+
+def _configured(conn: sqlite3.Connection, path: Path | str) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 15000")
@@ -225,6 +270,11 @@ def open_database(path: Path | str) -> sqlite3.Connection:
     conn = connect(path)
     try:
         before = conn.execute("PRAGMA user_version").fetchone()[0]
+        if 0 < before < SCHEMA_VERSION and str(path) != ":memory:":
+            try:
+                make_copy(conn, Path(path))  # an older version cannot open what comes next
+            except CopyError as exc:
+                raise (_damage(path) if _damaged(exc.__cause__) else DatabaseError(str(exc))) from exc
         migrate(conn)
         if before == 1:
             Repository(conn).scrub(vacuum=True)

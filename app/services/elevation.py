@@ -1,15 +1,21 @@
-"""Read a bounded Security-log stream. Only the protected reader requests elevation."""
+"""Read the Security log once. Windows lets only an administrator do that, so one of these asks for permission:
+Windows' own event log tool, which is on every computer, or the separately installed Marked Security Reader.
+Marked's own code never runs with more rights."""
 from __future__ import annotations
 
 import ctypes
 import os
+import shutil
 import struct
+import subprocess
+import tempfile
 import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
-from app.core.timeutil import to_utc_iso, utc_now
+from app.core.paths import data_dir
+from app.core.timeutil import to_utc_iso, utc_now, xpath_time
 from app.forensics.collectors import eventlog
 from app.forensics.normalization.normalizer import normalize
 from app.forensics.parsers.event_xml import EventParseError, parse_event_xml
@@ -23,8 +29,10 @@ MAX_BYTES = 64 * 1024 * 1024
 MAX_RECORDS = 5000
 SPECS = tuple(s for s in SOURCE_SPECS if s.channel == SECURITY)
 ALLOWED = {(s.provider, eid) for s in SPECS for eid in s.event_ids}
-NO_READER = ("Windows denied access. The optional Marked Security Reader is not installed and is not included "
-             "in this beta. Ask the PC administrator about read access, or review the activity already available.")
+MAX_COPIED = 20_000  # newest first. A home computer writes a few hundred of these a day
+WAIT_S = 300  # the permission window can stay open for a while
+COPY_FOLDER, COPY_NAME = "security-copy-", "security.evtx"
+NO_PERMISSION = "Windows did not get your permission, so nothing was read."
 
 
 def _trusted_reader() -> Path:
@@ -156,6 +164,67 @@ def _native_chunks(days: int) -> Iterator[bytes]:
             win32api.CloseHandle(proc)
 
 
+def _windows_tool() -> Path:
+    import win32api
+
+    return Path(win32api.GetSystemDirectory(), "wevtutil.exe")  # from Windows itself, not from a variable
+
+
+def _wanted(days: int) -> str:
+    """The same records that Marked reads elsewhere, as one question."""
+    from datetime import timedelta
+
+    kinds = " or ".join(f"(Provider[@Name='{s.provider}'] and ({' or '.join(f'EventID={i}' for i in s.event_ids)}))"
+                        for s in SPECS)
+    return f"*[System[({kinds}) and TimeCreated[@SystemTime >= '{xpath_time(utc_now() - timedelta(days=days))}']]]"
+
+
+def _wait(process, seconds: float) -> int | None:
+    """The exit code, or None while it is still running."""
+    import win32event
+    import win32process
+
+    if win32event.WaitForSingleObject(process, int(seconds * 1000)) != win32event.WAIT_OBJECT_0:
+        return None
+    return win32process.GetExitCodeProcess(process)
+
+
+def remove_copies() -> None:
+    """Only Marked's own temporary copies. One can stay behind when the computer turns off during a check."""
+    for folder in data_dir().glob(COPY_FOLDER + "*"):
+        if folder.is_dir() and not folder.is_symlink() and {p.name for p in folder.iterdir()} <= {COPY_NAME}:
+            shutil.rmtree(folder, ignore_errors=True)
+
+
+def _windows_copy(days: int) -> Iterator[str | eventlog.UnreadableRecord]:
+    """Windows' own tool writes the wanted records to a file in Marked's folder. Its window asks the person first."""
+    import pywintypes
+    from win32com.shell import shell, shellcon
+
+    remove_copies()
+    folder = Path(tempfile.mkdtemp(prefix=COPY_FOLDER, dir=data_dir()))
+    target, tool = folder / COPY_NAME, _windows_tool()
+    try:
+        try:
+            process = shell.ShellExecuteEx(
+                fMask=shellcon.SEE_MASK_NOCLOSEPROCESS | 0x100, lpVerb="runas", lpFile=str(tool),
+                lpParameters=subprocess.list2cmdline(["epl", SECURITY, str(target), f"/q:{_wanted(days)}"]),
+                lpDirectory=str(tool.parent), nShow=0)["hProcess"]
+        except pywintypes.error as exc:
+            raise PermissionError(NO_PERMISSION) from exc
+        code = _wait(process, WAIT_S)
+        if code is None:
+            raise TimeoutError("Windows did not finish copying the sign-in records. Try again.")
+        if code:
+            raise OSError(f"Windows could not copy its sign-in records (code {code}).")
+        for n, xml in enumerate(eventlog.read_entries(str(target), "*", MAX_COPIED + 1, True, file=True)):
+            if n == MAX_COPIED:
+                raise ValueError(f"Windows had more records than one check takes. The newest {MAX_COPIED:,} were saved.")
+            yield xml
+    finally:
+        remove_copies()
+
+
 def _read_current(days: int):
     from datetime import timedelta
 
@@ -168,26 +237,24 @@ def _read_current(days: int):
             yield xml
 
 
-def check_import_access(repo: Repository) -> tuple[bool, str]:
-    """Return whether the reader needs explicit consent and any reason to stop before prompting."""
+def check_import_access(repo: Repository) -> tuple[str, str]:
+    """Who has to ask for permission: nobody (""), the installed "reader" or "windows". And a reason to stop first."""
     state, detail, oldest = eventlog.probe_channel(SECURITY)
     repo.save_source_status(SourceStatus("security", "Windows Security log", SECURITY, state, detail, oldest))
     if state in (SourceState.AVAILABLE, SourceState.EMPTY):
-        return False, ""
+        return "", ""
     if state != SourceState.ACCESS_DENIED:
-        return False, detail or "Windows sign-in history is unavailable. Check this source again later."
+        return "", detail or "Windows sign-in history is unavailable. Check this source again later."
     try:
         _trusted_reader()
-    except FileNotFoundError:
-        return False, NO_READER
-    except Exception:
-        return False, ("Marked could not verify the optional Security Reader. Ask the PC administrator to check "
-                       "its installation. No permission request was sent.")
-    return True, ""
+    except Exception:  # noqa: BLE001 - not installed, or not in a state to be trusted
+        return "windows", ""
+    return "reader", ""
 
 
-def run_elevated_collection(repo: Repository, *, allow_reader: bool = False) -> tuple[bool, str]:
-    """Prefer current permissions. Record partial progress in the caller's database only."""
+def run_elevated_collection(repo: Repository, *, way: str = "") -> tuple[bool, str]:
+    """Prefer current permissions. Ask for more only in the way the person agreed to. Record partial progress in
+    the caller's database only."""
     days = max(1, min(365, int(Preferences(repo).get("lookback_days"))))
     batch = []
     total = signins = skipped = 0
@@ -226,11 +293,9 @@ def run_elevated_collection(repo: Repository, *, allow_reader: bool = False) -> 
         except eventlog.EventLogUnavailable as exc:
             if exc.winerror != 5:
                 raise
-            if not allow_reader:
+            if not way:
                 raise PermissionError("Windows access changed. Check sign-in access again in Settings.") from exc
-            consume(_frames(_native_chunks(days)))
-    except FileNotFoundError:
-        error = NO_READER
+            consume(_windows_copy(days) if way == "windows" else _frames(_native_chunks(days)))
     except Exception as exc:
         error = "Windows verification was cancelled." if getattr(exc, "winerror", 0) == 1223 else str(exc)
     try:

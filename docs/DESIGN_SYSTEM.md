@@ -13,18 +13,21 @@ In Investigate, place **Last lock to unlock** beside the other period presets an
 |---|---|---|---|
 | bg | `#111215` | `#F5F5F7` | window and sidebar |
 | surface | `#1D1E22` | `#FFFFFF` | panels, tables, inputs |
-| border / selected | `#303137` | `#E5E5E7` / `#E8E8ED` | hairlines, selected rows, button and field outlines |
-| border_hover | `#4A4B52` | `#CDCDD2` | outlined controls on hover and press (reuses the scrollbar greys; no new colour) |
+| border / selected | `#303137` | `#E5E5E7` / `#E8E8ED` | hairlines and panel edges; selected rows, which also carry a 3 px bar |
+| edge | `#4C4D55` | `#C0C0C6` | button outlines: plain to see, while the label says what the button is |
+| control | `#6C6D74` | `#8B8B91` | outlines of fields, lists and boxes a person fills in: at least 3:1 |
+| border_hover | `#96979E` | `#5F5F65` | either outline on hover and press |
 | text | `#F5F5F7` | `#1D1D1F` | primary text, primary button fill |
-| text2 | `#85858B` | `#6E6E73` | secondary text |
-| text3 | `#5D5E64` | `#A1A1A6` | tertiary notes, placeholders |
+| text2 | `#9FA0A6` | `#626268` | secondary text and placeholders: at least 4.5:1 on every surface, selected rows included |
+| text3 | `#6C6D74` | `#8B8B91` | disabled controls and small marks, never words a person needs |
+| focus | `#E1E1E6` | `#1D1D1F` | the control that has the keyboard |
 | hover / pressed | `#26272C` / `#2B2C31` | `#EDEDF0` / `#E3E3E8` | interaction feedback |
-| warning | `#C8A560` | `#8A6516` | *Review* severity, permission problems |
-| error | `#D57B72` | `#B03A2E` | *Important* severity, failures, destructive buttons |
+| warning | `#C8A560` | `#7E5B12` | *Review* severity, permission problems |
+| error | `#DE8A81` | `#B03A2E` | *Important* severity, failures, destructive buttons |
 
 Light mode is tuned separately, not inverted: white surfaces on a grey ground, a darker focus ring
 and darker muted colours to keep contrast on white. Colour is only used for state. The primary button
-is the text colour itself.
+is the text colour itself. `tests/unit/test_contrast.py` measures every token on every surface it is drawn on.
 
 ## Type
 
@@ -43,7 +46,7 @@ Use **Marked** in window titles, menus, installer text and prose. The painted wo
 
 ## Wordmark
 
-The approved artwork joins a cursive lowercase m to the Instrument Sans Medium letters arked. The sidebar, welcome guide and splash paint resolution-aware images from `app/ui/assets/branding`. PDF documents use a flat typographic heading for print.
+The approved artwork joins a cursive lowercase m to the Instrument Sans Medium letters arked. The sidebar, welcome guide and launch paint resolution-aware images from `app/ui/assets/branding`. PDF documents use a flat typographic heading for print.
 
 At rest, the rail shows a white cursive m in Dark and a black one in Light on the sidebar background. A keyboard focus ring makes the expand action visible. The executable, installer, taskbar and tray share a fixed dark icon tile.
 
@@ -62,7 +65,7 @@ There are two kinds of button, both defined once in `theme.stylesheet()` and cre
 | Kind | Look | Use |
 |---|---|---|
 | Primary | filled with the text colour (`primary_bg`), no outline of its own | the one main action of an area: *Investigate*, *Create report*, *New case*, *Continue*, *Try again* |
-| Outlined secondary | `surface` fill, 1 px `border` outline, 7 px radius, `text` label; on hover the fill becomes `hover` and the outline `border_hover`; pressed uses `pressed`; disabled keeps the outline with `text3` | every other action, including *Open data folder*, *Copy details*, the Investigate period presets, *Back* and *Quit* |
+| Outlined secondary | `surface` fill, 1 px `edge` outline, 7 px radius, `text` label; on hover the fill becomes `hover` and the outline `border_hover`; pressed uses `pressed`; disabled keeps the outline with `text3` | every other action, including *Open data folder*, *Copy details*, the Investigate period presets, *Back* and *Quit* |
 
 - There is no borderless text button any more. 0.1.2's `quiet` style (transparent, grey text) made
   actions such as *Open data folder* look like captions until hovered; it was removed, and
@@ -75,7 +78,7 @@ There are two kinds of button, both defined once in `theme.stylesheet()` and cre
 - Links: the only underlined links are real web addresses inside text (palette `Link` colour). Navigation
   such as *Details and permissions* is an outlined button.
 - Every button gets a pointing-hand cursor, keyboard focus (`StrongFocus`), a visible
-  `:focus-visible` outline in the `focus` colour, and an accessible name (its label, or an explicit name
+  outline in the `focus` colour when it is reached by key, and an accessible name (its label, or an explicit name
   where the label alone is ambiguous, such as *Investigate: 6 wrong passwords in a row for alex*).
 - `tests/ui/test_simple_mode_ui.py` renders every push button in the window and its dialogs, in both
   themes, and checks that outlined ones have a visible edge and primary ones the primary fill.
@@ -88,8 +91,19 @@ There are two kinds of button, both defined once in `theme.stylesheet()` and cre
   (`5` *failures*, `60` *seconds*), never a suffix inside it.
 - Date and time fields are `DateTimeBox`, with the same inner margins. (Qt's stylesheet padding does
   not reach the edit area of spin and date boxes, which is why 0.1.2's text touched the left border.)
-- Filter drop-downs are `FilterCombo`: wide enough for their longest option when there is room, and
-  each option has a tooltip with its full text.
+- Every other drop-down is `ChoiceBox`, which ends a long choice with an ellipsis. Qt cuts it inside a letter.
+- Marked selects rows with `choose_row`, never with Qt's `selectRow` or `setCurrentRow`. Those also obey a Ctrl or
+  Shift key that is still down from a shortcut.
+- Filter drop-downs are `FilterCombo`: as wide as the present choice, so the search field keeps its room. The open
+  list fits the longest option, and each option has a tooltip with its full text.
+- In a list of events, what happened gets the room first. *Source*, then *Type*, then the *ID*, step aside in a narrow list. The
+  inspector shows all three.
+
+## Text from evidence
+
+A name can hold characters nobody can see, and one of them reverses the text after it. `app/core/text.py` spells them
+out, as in `invoice[U+202E]fdp.exe`, on every screen and in the PDF. *Copy*, CSV and JSON keep the exact characters.
+Half a character, which only Windows file names allow, cannot be stored in any file. It is spelled out everywhere.
 
 ## Simple and Advanced
 
@@ -161,15 +175,42 @@ too: it can be triggered from the keyboard, and animating width would re-lay out
 Native dialogs and tray balloons use Windows' own animations. There are no spinners: long work shows a
 2 px indeterminate bar with a plain status sentence.
 
-The one designed motion is the startup splash. The logo's opacity goes from 0 to 1 over 240 ms on
-`cubic-bezier(0.23, 1, 0.32, 1)`, the strong ease-out curve for entrances. It runs once per launch and
-never on navigation. The window replaces the splash as soon as it is built, even mid-fade; there is no
-minimum display time. If the wait passes 1.2 s, a single line explains it. With Windows' *Animation
-effects* turned off (or `MARKED_REDUCED_MOTION=1`), the logo appears without a fade.
+The one designed motion is the launch. It runs once per start and never on navigation.
+
+1. **Write, 720 ms.** The window opens at its final size and place, in the theme's background colour,
+   title bar included. A pen writes the cursive m and carries on through the letters. The m takes just
+   over half of the time. `assets/branding/wordmark-ink.png` stores when the pen reaches each pixel
+   (`scripts/make_ink_map.py` draws it); every pixel shown comes from the approved artwork, and the last
+   frame is that artwork.
+2. **Hold.** The main window is built only after the pen has stopped, so building it can never freeze a
+   moving picture. After 900 ms of holding, one line explains the wait.
+3. **Reveal, 520 ms.** The same logo travels to its place in the sidebar, gaining height first so it
+   passes above the page titles and the menu. The sidebar and then the page fade in behind it. With a
+   collapsed sidebar the letters are taken back and the m alone lands on the monogram.
+
+Writing uses a sine ease-in-out, because a hand starts and stops. Travel uses
+`cubic-bezier(0.77, 0, 0.175, 1)`; everything that appears uses `cubic-bezier(0.23, 1, 0.32, 1)`.
+
+Rules that hold for any change to it:
+
+- Any key, click, wheel turn or touch ends the current part at once. During the reveal the input still
+  reaches the control it was meant for.
+- A slow computer drops frames. It never plays the launch for longer.
+- The viewing lock wins. A locked start fades the logo out and shows the lock screen only. Locking half
+  way removes the picture of the window immediately.
+- With Windows' *Animation effects* turned off (or `MARKED_REDUCED_MOTION=1`), the finished logo appears
+  and the window replaces it. Nothing moves.
+- The close button works while the profile is being prepared. A running migration finishes first.
+- It is painted with `QPainter` only: no web view, video, or extra dependency.
 
 ## Accessibility
 
-- Visible focus border on every input, button and table (`:focus-visible`).
+- Visible focus on every input, button, box and table. Qt style sheets have no `:focus-visible`, so
+  `ThemeManager` marks the control that was reached by key (`keyboard="true"`). Outlined controls get a 2 px
+  `focus` edge, filled buttons a ring inside the fill. A mouse click stays quiet. Enter works like Space.
+- A page that continues below its edge fades out, so a cut sentence never looks like the end.
+- One filled button at a time. In Investigate it is *Investigate* until the period on screen has been reviewed,
+  then *Review events*.
 - Keyboard: Ctrl+1–5 pages, Ctrl+, settings, Ctrl+\ sidebar, Ctrl+I investigate, Ctrl+F search,
   Ctrl+B bookmark, Ctrl+N new case, Ctrl+Enter run investigation, F5 collect, Ctrl+Q quit. Sidebar
   controls activate with Space or Enter. Hidden sidebar items leave the tab order. Focus moves to the

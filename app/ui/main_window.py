@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QMainWindow,
     QMenu,
+    QMessageBox,
     QStackedWidget,
     QStatusBar,
     QSystemTrayIcon,
@@ -59,6 +60,7 @@ PAGES = [("overview", "Overview"), ("timeline", "Timeline"), ("investigate", "In
          ("reports", "Reports")]
 NARROW_WIDTH = 1000  # below this the sidebar collapses on its own; it reopens above WIDE_WIDTH
 WIDE_WIDTH = 1080
+WM_ENDSESSION = 0x0016
 
 
 class MSG(ctypes.Structure):
@@ -129,6 +131,10 @@ class MainWindow(QMainWindow):
 
         self._tray()
         self._shortcuts()
+        # Windows ends the session, or anything else ends the application, without a close event.
+        QGuiApplication.instance().commitDataRequest.connect(self._before_session_ends)
+        # Qt answers WM_ENDSESSION at the first window it reaches, and that is not always this one.
+        QGuiApplication.instance().aboutToQuit.connect(self._closed_from_outside)
         self._notified: set[tuple] = set()
         self._last_pass = utc_now()
 
@@ -175,6 +181,7 @@ class MainWindow(QMainWindow):
         pages = [(key, text, key, f"Ctrl+{i + 1}") for i, (key, text) in enumerate(PAGES)]
         side = Sidebar(pages, [("settings", "Settings", "settings", "Ctrl+,")], status)
         side.navigate.connect(self.go)
+        side.help_btn.clicked.connect(self.show_help)
         side.collapsed_changed.connect(self._sidebar_toggled)
         self._auto_collapsed = False
         side.set_collapsed(bool(self.ctx.prefs.get("sidebar_collapsed")))
@@ -272,6 +279,7 @@ class MainWindow(QMainWindow):
         if tracking and not self._observer_on:
             self._observer_on = self._session_registered
             if self._observer_on:
+                session_observer.open_run(self.ctx.repo, launch=not hasattr(self, "_heartbeat"))
                 session_observer.start_coverage(self.ctx.repo)
             else:
                 now = utc_now()
@@ -280,6 +288,7 @@ class MainWindow(QMainWindow):
         elif not tracking and self._observer_on:
             self._observer_on = False
             session_observer.extend_coverage(self.ctx.repo)
+            session_observer.close_run(self.ctx.repo, session_observer.TRACKING_OFF)
         self.ctx.observer_active = self._observer_on
         self.screens["settings"].render_sources()
 
@@ -438,6 +447,15 @@ class MainWindow(QMainWindow):
         if QSystemTrayIcon.isSystemTrayAvailable():
             self.tray.show()
 
+    def keep_tray(self, tries: int = 30) -> None:
+        """At sign-in Marked can be ready before the taskbar is. Without an icon it could not be reached, so show it."""
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray.show()
+        elif tries:
+            QTimer.singleShot(2000, self, lambda: self.keep_tray(tries - 1))
+        else:
+            self.showMinimized()
+
     def _update_tray(self) -> None:
         if not hasattr(self, "tray"):
             return
@@ -469,6 +487,7 @@ class MainWindow(QMainWindow):
         for i, (key, _text) in enumerate(PAGES):
             QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self, activated=lambda k=key: self.go(k))
         QShortcut(QKeySequence("Ctrl+,"), self, activated=lambda: self.go("settings"))
+        self.help_shortcut = QShortcut(QKeySequence("F1"), self, activated=self.show_help)
         QShortcut(QKeySequence("Ctrl+I"), self, activated=lambda: self.go("investigate"))
         QShortcut(QKeySequence("F5"), self, activated=lambda: self.ctx.monitor.collect_now())
         QShortcut(QKeySequence("Ctrl+Q"), self, activated=self.quit)
@@ -486,9 +505,11 @@ class MainWindow(QMainWindow):
         super().changeEvent(e)
 
     def nativeEvent(self, event_type, message):
-        if self._session_registered and event_type == b"windows_generic_MSG":
+        if event_type == b"windows_generic_MSG":
             msg = MSG.from_address(int(message))
-            if msg.message == session_observer.WM_WTSSESSION_CHANGE:
+            if msg.message == WM_ENDSESSION and msg.wParam:
+                self._end_now()
+            elif self._session_registered and msg.message == session_observer.WM_WTSSESSION_CHANGE:
                 self._session_change(int(msg.wParam), int(msg.lParam))
         return super().nativeEvent(event_type, message)
 
@@ -505,6 +526,54 @@ class MainWindow(QMainWindow):
             except Exception:  # noqa: BLE001 - never let observation break the window
                 log.exception("Could not record a session notification")
 
+    def _before_session_ends(self, manager=None) -> None:
+        """Windows, or an installer, asks whether Marked may be closed. Words that cannot be saved are a reason not to."""
+        if not self._save_work() and manager is not None:
+            manager.cancel()
+
+    def _closed_from_outside(self) -> None:
+        self._shutdown(session_observer.ENDED_BY_WINDOWS)  # nothing left to do after a normal Quit
+
+    def _end_now(self) -> None:
+        """It is decided: the session ends, or an update is about to replace the program. The tray is no place to stay."""
+        self.quitting = True
+        self._shutdown(session_observer.ENDED_BY_WINDOWS)
+        QApplication.instance().quit()
+
+    def show_help(self) -> None:
+        if self.view_lock.locked:
+            return
+        from app.ui.dialogs.help import HelpDialog
+
+        HelpDialog(self).exec()
+
+    def _save_work(self) -> bool:
+        return "cases" not in self.screens or self.screens["cases"]._save_text()
+
+    def _may_quit(self) -> bool:
+        """Unsaved words are only given up when the owner says so."""
+        while not self._save_work():
+            box = QMessageBox(QMessageBox.Icon.Warning, "Your notes are not saved", "Marked could not save your case notes.",
+                              QMessageBox.StandardButton.Retry | QMessageBox.StandardButton.Discard
+                              | QMessageBox.StandardButton.Cancel, self)
+            box.setInformativeText(f"Reason: {self.screens['cases'].save_error}\n\nCancel to go back and copy them first.")
+            box.button(QMessageBox.StandardButton.Discard).setText("Quit without saving")
+            box.setDefaultButton(QMessageBox.StandardButton.Retry)
+            answer = box.exec()
+            if answer == QMessageBox.StandardButton.Discard:
+                return True
+            if answer != QMessageBox.StandardButton.Retry:
+                return False
+        return True
+
+    def _owner_quits(self) -> bool:
+        if not self.view_lock.may_quit():
+            return False
+        if self._save_work():
+            return True
+        self.view_lock.reveal()  # the owner was just verified, and has to see which words are not saved
+        return self._may_quit()
+
     def closeEvent(self, e) -> None:
         if not self.quitting and self.ctx.prefs.get("close_to_tray") and QSystemTrayIcon.isSystemTrayAvailable():
             e.ignore()
@@ -517,22 +586,32 @@ class MainWindow(QMainWindow):
                                       f"{state}. Right-click the tray icon and choose Quit Marked to exit completely.",
                                       QSystemTrayIcon.MessageIcon.Information, 10_000)
             return
-        self._shutdown()
+        if not self.quitting:
+            if not self._owner_quits():
+                e.ignore()
+                return
+            self.quitting = True
+            self._shutdown()
         e.accept()
         QApplication.instance().quit()
 
     def quit(self) -> None:
+        if self.quitting or not self._owner_quits():
+            return
         self.quitting = True
         self._shutdown()
         QApplication.instance().quit()
 
-    def _shutdown(self) -> None:
+    def _shutdown(self, how: int = session_observer.QUIT) -> None:
         if getattr(self, "_shut", False):
             return
         self._shut = True
-        self.view_lock.stop()
+        self._save_work()
         if self._observer_on:
             session_observer.extend_coverage(self.ctx.repo)
+            verified = {"verified": "yes" if self.view_lock.enabled else "no"} if how == session_observer.QUIT else {}
+            session_observer.close_run(self.ctx.repo, how, **verified)
+        self.view_lock.stop()
         if self._session_registered:
             session_observer.unregister(int(self.winId()))
             self._session_registered = False

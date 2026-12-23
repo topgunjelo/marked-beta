@@ -36,6 +36,14 @@ ACTIVITIES = {
     "sysmon": "App starts",
     "devices": "Devices",
     "storage": "Storage",
+    "defender": "Virus protection",
+    "installs": "Installed programs",
+    "apps": "Installed apps",
+    "firewall": "Firewall",
+    "powershell": "PowerShell scripts",
+    "wlan": "Wi-Fi",
+    "system": "Power and services",
+    "sessions": "Sessions",
 }
 
 
@@ -92,7 +100,7 @@ def lead_observation(result: InvestigationResult) -> tuple[str, str, list[Event]
         selected = failures
     elif result.notable_events:
         best = max(result.notable_events, key=lambda e: e.severity.rank)
-        fact = f"{plain.describe(best)} · {format_local(best.timestamp)} · {best.source}"
+        fact = f"{plain.describe(best)} · {format_local(best.timestamp)} · {plain.source_label(best, True)}"
         selected = [best]
     else:
         fact = ("Only routine activity was saved for this period." if events else

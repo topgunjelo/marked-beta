@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from app.core.text import storable
 from app.core.timeutil import parse_system_time
 
 _NS = "{http://schemas.microsoft.com/win/2004/08/events/event}"
+
+
+# Windows writes names into the log as they are, and XML does not allow these characters. A record nobody can
+# read is a good place to hide, so they are carried past the parser and put back.
+_CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+_CARRIER = 0xF0000  # a private plane: control character 7 travels as U+F0007
+_CARRIED = re.compile("[\U000f0000-\U000f001f\U000ffffe\U000fffff]")
 
 
 class EventParseError(ValueError):
@@ -43,11 +52,24 @@ def _int(text: str | None) -> int | None:
         return None
 
 
+def _plain(text: str | None) -> str:
+    return (text or "").strip()
+
+
+def _carried(text: str | None) -> str:
+    return _CARRIED.sub(lambda m: chr(ord(m[0]) - _CARRIER), text or "").strip()
+
+
 def parse_event_xml(xml_text: str) -> ParsedEvent:
     if not xml_text or not xml_text.strip():
         raise EventParseError("empty event XML")
+    xml_text = storable(xml_text)
+    readable, value = xml_text, _plain
+    if _CONTROL.search(xml_text) and not _CARRIED.search(xml_text):
+        readable = _CONTROL.sub(lambda m: chr(_CARRIER + ord(m[0])), xml_text)
+        value = _carried
     try:
-        root = ET.fromstring(xml_text)
+        root = ET.fromstring(readable)
     except ET.ParseError as exc:
         raise EventParseError(f"malformed event XML: {exc}") from exc
     if _local(root.tag) != "Event":
@@ -89,13 +111,13 @@ def parse_event_xml(xml_text: str) -> ParsedEvent:
             if not name:
                 name = f"Data{unnamed}"
                 unnamed += 1
-            data[name] = (item.text or "").strip()
+            data[name] = value(item.text)
     user_data = root.find(f"{_NS}UserData")
     if user_data is not None:
         # UserData schemas vary by provider; keep leaf elements by local name.
         for item in user_data.iter():
             if len(item) == 0 and item is not user_data:
-                data.setdefault(_local(item.tag), (item.text or "").strip())
+                data.setdefault(_local(item.tag), value(item.text))
 
     return ParsedEvent(
         provider=provider,

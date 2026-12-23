@@ -4,12 +4,13 @@ them leaks technical jargon. Presentation only: these tests also check that noth
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
 
 from app.forensics import plain_language as plain
-from app.forensics.collectors.session_observer import WTS_EVENTS, build_event
+from app.forensics.collectors.session_observer import OWN_EVENTS, WTS_EVENTS, build_event, own_event
 from app.forensics.rules import engine
 from app.forensics.sources import EVIDENCE_SOURCES, SOURCE_SPECS
 from app.forensics.sources import SECURITY_AUDITING as SEC
@@ -17,7 +18,7 @@ from app.models.event import Category, Severity
 from app.models.source import SourceState, SourceStatus
 from app.services.investigation import InvestigationService
 from app.storage.repository import EventFilter
-from tests.fixtures import BASE, boot, cleared, failed, lock, logon, make, process, service, usb
+from tests.fixtures import BASE, boot, cleared, failed, lock, logon, make, process, protection, service, usb
 
 # Event IDs marked reads, and the technical words Simple mode must never show.
 _IDS = sorted({i for spec in SOURCE_SPECS for i in spec.event_ids if i >= 100})
@@ -141,7 +142,9 @@ def _all_record_types():
         make("Microsoft-Windows-Sysmon", 22, 67, {"Image": r"C:\Tools\app.exe", "QueryName": "example.org",
                                                   "User": r"FIXTURE\alex"}),
     ]
+    events += protection.every_type()
     events += [build_event(code, 1, BASE + timedelta(minutes=70 + code)) for code in WTS_EVENTS]
+    events += [own_event(code, BASE + timedelta(minutes=code)) for code in OWN_EVENTS]
     return events
 
 
@@ -194,13 +197,17 @@ def test_describe_never_changes_the_stored_record(record_types):
 # --- findings ------------------------------------------------------------------------------------
 
 def _scenario():
-    """Records that make every rule R001-R008 produce at least one finding."""
+    """Records that make every rule produce at least one finding."""
     events = [boot(0), usb(1)]                                            # R006 (startup)
     events += [failed(10 + i * 0.5) for i in range(6)] + [logon(14)]    # R001, R002
     events += [cleared(20)]                                             # R003
     events += [lock(30), usb(35), process(36, r"C:\Users\alex\Downloads\photo_viewer_setup.exe"),
                service(37, "Contoso Update Service"), lock(50, locked=False)]  # R004, R005, R006, R007
     events += [make("Microsoft-Windows-Kernel-Power", 41, 60, {"BugcheckCode": "0"})]  # R008
+    events += [protection.threat(1116, 70), protection.threat(1117, 71, action=2)]  # R009
+    events += [protection.defender(5001, 75), protection.firewall_switch(76, False)]  # R010
+    events += [replace(own_event(code, BASE + timedelta(minutes=code)), computer=events[0].computer)
+               for code in (104, 105)]  # R011
     return events
 
 

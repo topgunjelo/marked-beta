@@ -1,0 +1,30 @@
+name: Something does not work
+description: Tell us what happened. This page is public.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Everybody can read this. **Do not attach reports, screenshots or records from your computer.** They can show names, times and places.
+        For a security problem, use *Report a vulnerability* on the Security page instead.
+  - type: textarea
+    id: details
+    attributes:
+      label: Details from Marked
+      description: In Marked, press F1 and choose Report a problem. Paste what it copied. It holds no names and no folders.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What did you do, and what happened?
+      placeholder: I opened Investigate, chose Last hour, and ...
+    validations:
+      required: true
+  - type: checkboxes
+    id: private
+    attributes:
+      label: Before you send it
+      options:
+        - label: I removed names, account names, folder names and anything else that is private.
+          required: true

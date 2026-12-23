@@ -6,12 +6,14 @@ from functools import lru_cache
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QRectF, QSize, QSizeF, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPen
+from PySide6.QtGui import QColor, QImage, QPainter, QPen, qRgba
 from PySide6.QtWidgets import QAbstractButton, QApplication, QWidget
 
 from app.ui.theme import current
 
 _ART = Path(__file__).resolve().parents[1] / "assets" / "branding"
+MONOGRAM_IN_WORDMARK = QRectF(0, 142, 551, 356)  # the monogram is the m of the 2208 x 498 wordmark
+PEN_EDGE = 10  # ink map steps over which the wet edge of the stroke turns solid
 
 
 @lru_cache(maxsize=4)
@@ -32,17 +34,56 @@ def _scaled(name: str, dark: bool, width: int) -> QImage:
     return _artwork(name, dark).scaledToWidth(width, Qt.TransformationMode.SmoothTransformation)
 
 
-def _paint_artwork(painter: QPainter, box: QRectF, name: str, dark: bool) -> None:
-    size = QSizeF(_artwork(name, dark).size()).scaled(box.size(), Qt.AspectRatioMode.KeepAspectRatio)
+def fitted(box: QRectF, name: str = "wordmark") -> QRectF:
+    """The rectangle the artwork really covers when it is painted into box."""
+    size = QSizeF(_artwork(name, False).size()).scaled(box.size(), Qt.AspectRatioMode.KeepAspectRatio)
     target = QRectF(0, 0, size.width(), size.height())
     target.moveCenter(box.center())
-    physical_width = max(1, round(size.width() * painter.deviceTransform().m11()))
+    return target
+
+
+@lru_cache(maxsize=8)
+def _ink_map(width: int, height: int) -> QImage:
+    """When the pen reaches each pixel, 0 to 255 (see scripts/make_ink_map.py)."""
+    path = _ART / "wordmark-ink.png"
+    ink = QImage(str(path))
+    if ink.isNull():
+        raise RuntimeError(f"Could not load Marked artwork: {path.name}")
+    ink = ink.convertToFormat(QImage.Format.Format_Grayscale8).scaled(
+        width, height, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    ink = ink.convertToFormat(QImage.Format.Format_Grayscale8)
+    ink.reinterpretAsFormat(QImage.Format.Format_Indexed8)
+    return ink
+
+
+def written_wordmark(dark: bool, width: int, progress: float) -> QImage:
+    """The wordmark as far as the pen has come. At 1.0 it is the approved artwork, untouched."""
+    art = _scaled("wordmark", dark, width)
+    if progress >= 1:
+        return art
+    reach = max(0.0, progress) * (255 + PEN_EDGE)
+    mask = QImage(_ink_map(art.width(), art.height()))
+    mask.setColorTable([qRgba(0, 0, 0, round(255 * min(1.0, max(0.0, (reach - at) / PEN_EDGE)))) for at in range(256)])
+    frame = art.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+    with QPainter(frame) as painter:
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        painter.drawImage(0, 0, mask)
+    return frame
+
+
+def _paint_artwork(painter: QPainter, box: QRectF, name: str, dark: bool) -> None:
+    target = fitted(box, name)
+    physical_width = max(1, round(target.width() * painter.deviceTransform().m11()))
     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
     painter.drawImage(target, _scaled(name, dark, physical_width))
 
 
+def paint_monogram(painter: QPainter, box: QRectF, dark: bool) -> None:
+    _paint_artwork(painter, box, "monogram", dark)
+
+
 def paint_icon_monogram(painter: QPainter, box: QRectF) -> None:
-    _paint_artwork(painter, box, "monogram", True)
+    paint_monogram(painter, box, True)
 
 
 def _protect(widget: QWidget) -> None:

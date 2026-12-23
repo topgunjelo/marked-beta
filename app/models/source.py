@@ -11,6 +11,7 @@ class SourceState(StrEnum):
     ACCESS_DENIED = "access_denied"
     NOT_INSTALLED = "not_installed"  # channel does not exist (e.g. Sysmon)
     ERROR = "error"
+    OFF = "off"  # read only when the owner asks for it
     UNKNOWN = "unknown"
 
     @property
@@ -21,6 +22,7 @@ class SourceState(StrEnum):
             "access_denied": "Needs permission",
             "not_installed": "Not installed",
             "error": "Error",
+            "off": "Turned off",
             "unknown": "Not checked",
         }[self.value]
 
