@@ -64,14 +64,9 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-; Ask a running marked (it may be in the tray) to close before files are replaced or removed.
-CloseApplications=yes
+; Ask the user to quit explicitly. Restart Manager cannot always close an older tray copy.
+CloseApplications=no
 RestartApplications=no
-
-[InstallDelete]
-; Files that an earlier version had and this one does not. Only the folder of bundled program parts, which
-; the lines under [Files] fill again. Saved history is somewhere else and is never touched.
-Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
 Source: "{#DistDir}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
@@ -92,6 +87,70 @@ Filename: "{app}\marked.exe"; Description: "Open Marked"; Flags: nowait postinst
 ErrorCloseApplications=Marked is still open. Right-click its icon beside the clock and choose Quit Marked, then try again.
 
 [Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Exe: String;
+  Probe: TFileStream;
+begin
+  Result := 'Marked is still open or its files are busy. Quit Marked from the icon beside the clock, then retry.';
+  if CheckForMutexes('{#OpenMark}') then Exit;
+  Exe := ExpandConstant('{app}\marked.exe');
+  if FileExists(Exe) then begin
+    { Older releases have no mutex. Test for a running image without writing any bytes. }
+    try
+      Probe := TFileStream.Create(Exe, fmOpenReadWrite or fmShareExclusive);
+      Probe.Free;
+    except
+      Exit;
+    end;
+  end;
+  Result := '';
+end;
+
+procedure RetireFile(const Path: String);
+begin
+  if FileExists(Path) and not DeleteFile(Path) then
+    Log('A legacy component could not be removed: ' + ExtractFileName(Path));
+end;
+
+procedure RetireMetadata(const Folder: String);
+begin
+  RetireFile(Folder + '\direct_url.json');
+  RetireFile(Folder + '\INSTALLER');
+  RetireFile(Folder + '\METADATA');
+  RetireFile(Folder + '\RECORD');
+  RetireFile(Folder + '\REQUESTED');
+  RetireFile(Folder + '\WHEEL');
+  RetireFile(Folder + '\entry_points.txt');
+  RetireFile(Folder + '\top_level.txt');
+  RetireFile(Folder + '\licenses\LICENSE');
+  RemoveDir(Folder + '\licenses');
+  RemoveDir(Folder);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Parts, Qt: String;
+begin
+  { Only after the payload is installed. Never erase a working runtime before an update. }
+  if CurStep <> ssPostInstall then Exit;
+  Parts := ExpandConstant('{app}\_internal');
+  RetireMetadata(Parts + '\marked-0.1.6.dist-info');
+  RetireMetadata(Parts + '\marked-0.2.0.dist-info');
+  Qt := Parts + '\PySide6';
+  RetireFile(Qt + '\Qt6OpenGL.dll');
+  RetireFile(Qt + '\Qt6Pdf.dll');
+  RetireFile(Qt + '\Qt6Qml.dll');
+  RetireFile(Qt + '\Qt6QmlMeta.dll');
+  RetireFile(Qt + '\Qt6QmlModels.dll');
+  RetireFile(Qt + '\Qt6QmlWorkerScript.dll');
+  RetireFile(Qt + '\Qt6Quick.dll');
+  RetireFile(Qt + '\Qt6VirtualKeyboard.dll');
+  RetireFile(Qt + '\plugins\imageformats\qpdf.dll');
+  RetireFile(Qt + '\plugins\platforminputcontexts\qtvirtualkeyboardplugin.dll');
+  RemoveDir(Qt + '\plugins\platforminputcontexts');
+end;
+
 { Marked's own files, by name. Anything else in that folder is somebody's own and stays. }
 procedure DeleteHistory(const Folder: String);
 begin

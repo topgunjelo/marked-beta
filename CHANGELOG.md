@@ -2,6 +2,9 @@
 
 ## 0.3.0
 
+- Setup checks for an open copy before replacing files and retires obsolete components only after installation. Quit Marked from the tray before updating.
+- Packages exclude local build metadata. We withdrew the 0.1.6 and 0.2.0 installers and archives after finding a build path in the older ZIPs.
+
 The database version rises to 7, so an older Marked cannot open it. Marked keeps one checked copy from before the update. The packages are not signed.
 
 **Quit protection and recording gaps**

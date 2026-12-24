@@ -1,6 +1,6 @@
 # Install Marked
 
-For Windows 11, 64-bit. Windows 10 version 1809 or later is accepted by the installer, but Marked has not been tested there. You do not need to be an administrator, and you do not need an account.
+Windows 11 x64 is the target. We also tested upgrades, removal and startup at sign-in in a Windows 10 Home 22H2 virtual machine. Windows 10 does not support Marked’s Windows Hello checks. You can install Marked without administrator rights or a Marked account.
 
 ## 1. Download
 
@@ -40,7 +40,9 @@ Press **F1** for help at any time.
 
 ## Update
 
-Open the new installer. It asks an open Marked to close. Version 0.2.0 and earlier may not close by themselves: right-click the icon beside the clock and choose **Quit Marked** first. Your history and cases stay.
+Right-click the icon beside the clock and choose **Quit Marked** before opening the installer. Closing the window can leave Marked running. If setup reports busy files, close any other copy and retry. The update keeps your history and cases.
+
+Replacing an old portable copy? Extract the new ZIP into a fresh folder. Once you have checked your cases, remove the old program folder and old downloads. Keep your history and any reports or backups you saved. We withdrew the 0.1.6 and 0.2.0 downloads because their portable packages included a build folder path.
 
 The first start after an update can change the history file so that an older Marked cannot open it. Marked keeps one checked copy from before the change for 14 days. [How to go back](PRIVACY.md#the-copy-from-before-an-update)
 

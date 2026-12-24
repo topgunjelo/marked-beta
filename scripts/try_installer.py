@@ -16,6 +16,9 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import win32con
+import win32file
+
 ROOT = Path(__file__).resolve().parents[1]
 QUIET = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
 
@@ -54,8 +57,28 @@ def trial(program: Path, answer: str, root: Path) -> None:
     run(setup, *QUIET, f"/DIR={app}")
     wanted = tree(program)
     assert tree(app) == wanted, "The installed files differ from the built ones"
-    (app / "_internal" / "left by an older version.dll").write_text("old")
+    parts = app / "_internal"
+    old = parts / "PySide6" / "Qt6Pdf.dll"
+    assert not old.exists(), "Refresh the retired file list for this Qt version"
+    old.write_text("old")
+    for version in ("0.1.6", "0.2.0"):
+        legacy = parts / f"marked-{version}.dist-info"
+        legacy.mkdir()
+        (legacy / "direct_url.json").write_text("fixture")
+    unrelated = parts / "my file.txt"
+    unrelated.write_text("keep")
+    original = tree(app)
+    handle = win32file.CreateFile(str(app / "marked.exe"), win32con.GENERIC_READ, win32con.FILE_SHARE_READ,
+                                    None, win32con.OPEN_EXISTING, 0, None)
+    try:
+        blocked = subprocess.run([str(setup), *QUIET, f"/DIR={app}"], timeout=240, creationflags=0x08000000)
+        assert blocked.returncode != 0, "An update replaced an open program"
+        assert tree(app) == original and tree(data) == before, "A blocked update changed files"
+    finally:
+        handle.Close()
     run(setup, *QUIET, f"/DIR={app}")
+    assert unrelated.read_text() == "keep"
+    unrelated.unlink()
     assert tree(app) == wanted, "An update left something behind"
     assert tree(data) == before, "Installing changed the history"
     kernel = ctypes.windll.kernel32

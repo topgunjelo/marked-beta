@@ -14,6 +14,12 @@ or newer is required. 3.14.7 was used.
 Keep the project in a short path (for example `C:\src\marked`). Some native wheels (fontTools'
 compiled modules) fail to load from deeply nested paths with "The filename or extension is too long".
 
+## 0.3.0 distribution
+
+Use `scripts/build_release.ps1` to create the unsigned x64 setup, ZIP, two inventories and SHA-256 manifest. Do not include the optional reader. A packaging-only rebuild can reuse the verified ZIP payload after removing its portable-only `READ ME FIRST.txt` from a separate staging copy. Run ISCC with the script's version and directory definitions, regenerate the manifest and compare every installed file with that payload. Recheck the trial with the installer script and run the real installer only in an isolated account.
+
+Before carrying the installer forward, compare the retired dependency names in `packaging/marked.iss` with the new payload. Never delete the entire runtime before copying the update. The older download inventories below are historical. We withdrew the installers and archives for 0.1.6 and 0.2.0.
+
 ## 0.2.0 beta build
 
 Windows 11 x64, built from the local working tree based on `48cb1ef` with Python 3.14.7 and PyInstaller 6.22.3. The executable and setup product versions matched 0.2.0. Setup is unsigned. The optional privileged reader is absent. Installer preflight checks do not cover the full setup lifecycle.
@@ -175,7 +181,7 @@ Store route even more attractive.
 
 Sources: [1] [Free developer registration for individual developers](https://learn.microsoft.com/en-us/windows/apps/publish/whats-new-individual-developer)
 and the [announcement](https://blogs.windows.com/windowsdeveloper/2025/09/10/free-developer-registration-for-individual-developers-on-microsoft-store/);
-[2] [Azure Artifact Signing](https://azure.microsoft.com/en-us/products/artifact-signing),
+[2] [Azure Artifact Signing](https://learn.microsoft.com/en-us/azure/artifact-signing/),
 [Artifact Signing quickstart](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart),
 [Publish your first Windows app](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/publish-first-app);
 [3] [App package requirements for MSI/EXE apps](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msi/app-package-requirements)

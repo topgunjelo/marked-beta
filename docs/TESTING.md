@@ -10,9 +10,19 @@
 
 ### Independent candidate checks
 
-The fresh Windows Qt run on a hidden desktop passed 715 tests with one layout assertion failure and seven live Windows checks excluded. The failing test assumed the final category was long enough to force a wrap. All 13 categories were measured at 880 pixels. On native Windows, the last category left 237 pixels for search, above the 210 pixel threshold. Longer labels did wrap. The new test uses the widest category and source and waits for the actual child sizes, retaining the fit and wide-window assertions. It passed individually on native and offscreen Qt, each at scale 1 and 1.5. No runtime change was required. There was no second full native run.
+The fresh Windows Qt run on a hidden desktop passed 715 tests with one layout assertion failure and seven live Windows checks excluded. The failing test assumed the final category was long enough to force a wrap. All 13 categories were measured at 880 pixels. On native Windows, the last category left 237 pixels for search, above the 210 pixel threshold. Longer labels did wrap. The new test uses the widest category and source and waits for the actual child sizes, retaining the fit and wide-window assertions. It passed individually on native and offscreen Qt, each at scale 1 and 1.5. No runtime change was required. After that correction and the setup fix, a fresh full native run on an isolated Windows desktop passed all 716 selected tests in 760.52 seconds. Seven tests that access live Windows facilities were excluded.
 
-The focused offscreen pass covered 229 tests. The package trial exercised both ordinary and duplicate tray launches. The isolated installer trial passed with both history answers. Portable upgrade, saved notes, evidence, rollback and recovery into another database passed from both 0.1.6 and 0.2.0. Checks of the two real installer digests and versions did not execute them. A real reboot with startup enabled, production setup and removal on an independent account, and recovery on another computer remain unverified.
+The focused offscreen pass covered 229 tests. The package trial exercised both ordinary and duplicate tray launches. The isolated installer trial passed with both history answers. Portable upgrade, saved notes, evidence, rollback and recovery into another database passed from both 0.1.6 and 0.2.0. Recovery on a separate computer remains unverified.
+
+### Final Windows lifecycle checks
+
+Windows 10 Home x64 22H2 (19045.3803), disposable offline VM, synthetic cases only. A previous installer removed part of the old runtime when Windows could not close the application. That installer was rejected. The replacement uses the same 236 program files and checks for a busy executable before changing anything.
+
+- The final installer stopped before modifying either 0.1.6 or 0.2.0 in the tray. Both previous program inventories stayed identical. After normal Quit both upgrades succeeded. The shortcut targeted the installed copy. All 236 files matched, with no old build metadata.
+- Schema 4 and 6 migrated to 7. SQLite integrity, foreign keys, case links, notes including an edit before closing, bookmarks, event bytes and hashes matched. Both pre-update copies passed the corresponding checks.
+- Keeping history on removal preserved the database byte for byte. Deleting it removed the database and pre-update copy. An unrelated document and an outside copy survived. A separate install trial exercised a locked executable, a stale library, private installation metadata and both uninstall answers.
+- After a real restart the installed app started once with `--tray` and no visible window. The same application payload also passed portable startup, lock and unlock, disabling startup in Windows and opening a different copy without redirecting startup. Removing the installed copy preserved a portable startup selection. This was a local Windows account without Windows Hello.
+- A restored VM checkpoint contained a damaged extracted folder. A fresh extraction from the verified ZIP matched all 237 files and reopened the retained case. A repeat upgrade and removal left all 237 files unchanged.
 
 ## 0.3.0 development checks
 
@@ -30,7 +40,7 @@ The focused offscreen pass covered 229 tests. The package trial exercised both o
 | 100,000 records, `scripts/perf_benchmark.py` | Text search 123 ms, all rules over 7 days 58 ms, first view of a 50,000-record case 372 ms offscreen. The version before this work took 352 ms for that last step in the same setup. Single runs. |
 | Live logs of one PC, in memory | Counts, field names and status numbers only. Every record of the five new sources parsed. No Defender detection and no protection or firewall switch was there, so those rest on Windows' own templates and fixtures. |
 
-Not checked: the interface on a slow or second screen, the real uninstaller, the start at sign-in after a restart, a screen reader, other computers, Windows 10, and people other than the owner.
+Remaining checks include a second physical computer, a screen reader, fresh Windows 11 restart and Hello tests on the release build, and independent users.
 
 ## 0.2.0 candidate checks
 

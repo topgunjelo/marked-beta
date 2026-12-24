@@ -14,8 +14,16 @@ def section(name: str) -> list[str]:
     return [line for line in body[1].splitlines() if line.strip() and not line.startswith(";")] if body else []
 
 
-def test_an_update_starts_from_a_clean_program_folder():
-    assert section("InstallDelete") == ['Type: filesandordirs; Name: "{app}\\_internal"']
+def test_update_retires_only_known_files_after_success():
+    assert not section("InstallDelete")
+    code = "\n".join(section("Code"))
+    assert "function PrepareToInstall" in code and "fmShareExclusive" in code
+    gate = code.index("if CurStep <> ssPostInstall then Exit")
+    cleanup = code[gate:code.index("procedure DeleteHistory")]
+    assert "DelTree(" not in cleanup and "*" not in cleanup
+    assert "direct_url.json" in code
+    for version in ("0.1.6", "0.2.0"):
+        assert f"marked-{version}.dist-info" in cleanup
 
 
 def test_the_installer_never_removes_saved_history():

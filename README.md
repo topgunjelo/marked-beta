@@ -140,7 +140,7 @@ rest. See [docs/PRIVACY.md](docs/PRIVACY.md) and [docs/SECURITY.md](docs/SECURIT
   happened. Marked says this wherever it matters.
 - Security, lock/unlock audit and Sysmon parsing was written against documented schemas but has only
   been exercised with fixtures. See the verification table in EVIDENCE_SOURCES.md.
-- Tested on one Windows 11 computer. Windows 10 is accepted by the installer and has not been tested.
+- Windows 11 x64 is the target. We also tested upgrades, removal and startup at sign-in in a Windows 10 Home 22H2 virtual machine. Windows 10 does not support Marked’s Windows Hello checks.
 - Readable event channels can wake the collector. The interval check (default 60 seconds) catches missed notifications.
 - Builds (installer and portable ZIP) are not code-signed.
 - Marked is not antivirus software and cannot show that a computer has not been compromised.
